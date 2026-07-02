@@ -42,3 +42,38 @@ def test_plain_prose_returns_none():
 def test_empty_returns_none():
     assert InvestigationAgent._parse_json("") is None
     assert InvestigationAgent._parse_json("   ") is None
+
+
+# ── Protocol-variant normalization ──────────────────────────────────────────
+# Reasoning models drift from {"action": "<tool>"} into variants like
+# {"action": "tool", "args": {"name": "<tool>"}} — normalize instead of leaking.
+
+def test_normalizes_action_tool_with_name_in_args():
+    d = {"thought": "t", "action": "tool",
+         "args": {"name": "get_timeline", "around": "2026-05", "window_events": 20}}
+    n = InvestigationAgent._normalize_decision(d)
+    assert n["action"] == "get_timeline"
+    assert n["args"] == {"around": "2026-05", "window_events": 20}
+
+
+def test_normalizes_call_tool_variant():
+    d = {"action": "call_tool", "tool": "search", "args": {"query": "IP"}}
+    n = InvestigationAgent._normalize_decision(d)
+    assert n["action"] == "search"
+
+
+def test_normalizes_missing_action_with_tool_name():
+    d = {"tool_name": "check_frequency", "args": {"value": "x.exe"}}
+    n = InvestigationAgent._normalize_decision(d)
+    assert n["action"] == "check_frequency"
+
+
+def test_canonical_decision_untouched():
+    d = {"action": "get_findings", "args": {"severity": "high"}}
+    n = InvestigationAgent._normalize_decision(d)
+    assert n == d
+
+
+def test_answer_action_untouched():
+    d = {"action": "answer", "answer": "No IPs found."}
+    assert InvestigationAgent._normalize_decision(d)["action"] == "answer"

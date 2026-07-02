@@ -424,6 +424,36 @@ class InvestigationAgent:
             pass
         return None
 
+    @staticmethod
+    def _normalize_decision(decision: dict) -> dict:
+        """Normalize the protocol variants reasoning models emit.
+
+        The prompt asks for {"action": "<tool_name>", "args": {...}}, but models
+        drift into variants like:
+          {"action": "tool", "args": {"name": "get_timeline", ...}}
+          {"action": "call_tool", "tool": "search", "args": {...}}
+          {"tool_name": "search", "args": {...}}   (no action at all)
+        Rather than bounce those back (or worse, leak them to the analyst),
+        map them onto the canonical shape.
+        """
+        if not isinstance(decision, dict):
+            return decision
+        action = (decision.get("action") or "").strip()
+        args = decision.get("args") if isinstance(decision.get("args"), dict) else {}
+
+        # Generic action word with the real tool name stashed elsewhere.
+        if action in ("tool", "call", "call_tool", "use_tool", "tool_call", ""):
+            name = (decision.get("tool") or decision.get("tool_name")
+                    or decision.get("name") or args.get("name")
+                    or args.get("tool") or "")
+            if name:
+                decision = dict(decision)
+                decision["action"] = str(name).strip()
+                # The tool name doesn't belong in its own args.
+                new_args = {k: v for k, v in args.items() if k not in ("name", "tool")}
+                decision["args"] = new_args
+        return decision
+
     async def ask(self, question: str, history: list[dict] | None = None,
                   case_summary: str = "", max_steps: int = 6,
                   progress_cb: Callable | None = None) -> dict:
@@ -485,6 +515,10 @@ class InvestigationAgent:
 
             action = decision.get("action", "")
             thought = decision.get("thought", "")
+            # Normalize protocol variants ({"action":"tool","args":{"name":...}})
+            # before dispatching, so drifted-but-parseable calls still execute.
+            decision = self._normalize_decision(decision)
+            action = decision.get("action", "")
 
             if action == "answer":
                 answer = decision.get("answer", "")
@@ -572,6 +606,9 @@ class InvestigationAgent:
                 continue
 
             thought = decision.get("thought", "")
+            # Same protocol-variant normalization as ask() — models drift into
+            # {"action":"tool","args":{"name":...}} here too.
+            decision = self._normalize_decision(decision)
             action = decision.get("action", "")
 
             if action == "conclude":
