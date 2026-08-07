@@ -14,6 +14,7 @@
     - Browser history, RDP cache
     - Installed software, user accounts
     - File system timeline (recently modified files)
+    - OPTIONAL (-CollectFiles): raw file CONTENT for YARA scanning
 
     Output: Timestamped ZIP file with JSON data
 
@@ -21,13 +22,16 @@
     Right-click → Run as Administrator (recommended)
     Or: powershell -ExecutionPolicy Bypass -File .\ir_collect.ps1
     Or: powershell -ExecutionPolicy Bypass -File .\ir_collect.ps1 -Quick
+    Or: powershell -ExecutionPolicy Bypass -File .\ir_collect.ps1 -CollectFiles
 #>
 
 param(
     [switch]$Quick,        # Quick triage (skip heavy artifacts)
     [switch]$NoZip,        # Don't compress, leave folder
     [string]$OutputDir = "",# Custom output directory
-    [string]$Password = "infected"  # ZIP password (requires 7z)
+    [string]$Password = "infected", # ZIP password (requires 7z)
+    [switch]$CollectFiles, # Copy suspicious file BYTES so YARA has content to scan
+    [int]$MaxFileMB = 32   # Per-file size cap when -CollectFiles is used
 )
 
 $ErrorActionPreference = "SilentlyContinue"
@@ -59,6 +63,7 @@ Write-Host "  Time:      $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
 Write-Host "  Admin:     $IsAdmin"
 Write-Host "  Output:    $OutputDir"
 Write-Host "  Mode:      $(if ($Quick) {'Quick triage'} else {'Full collection'})"
+Write-Host "  Files:     $(if ($CollectFiles) {"YES — copying file content (max ${MaxFileMB}MB each)"} else {'metadata only (no YARA content scan)'})"
 Write-Host ""
 
 if (-not $IsAdmin) {
@@ -738,6 +743,157 @@ if (-not $Quick) {
 }
 
 # ═══════════════════════════════════════════
+# File content capture (for YARA)
+# ═══════════════════════════════════════════
+#
+# Everything above collects METADATA — paths, hashes, timestamps. YARA matches
+# file CONTENT, so without this stage the backend's YARA scanner has nothing
+# to work on and every collection comes back with zero content detections.
+#
+# Opt-in (-CollectFiles) because it makes the collection meaningfully larger
+# and may capture user data. Get authorisation before running it on a live
+# endpoint.
+#
+# The folder is deliberately named "files" and NOT "uploads": the backend's
+# _is_velociraptor_zip() treats any archive containing "uploads/" as a
+# Velociraptor collection, which would route this ZIP to the wrong parser and
+# silently drop every JSON artifact above. The YARA scanner's should_scan()
+# filters on extension and size only, never on path, so "files" works exactly
+# as well for scanning.
+
+if ($CollectFiles) {
+    Write-Host ""
+    Write-Host "  [*] Collecting file content for YARA scanning..." -ForegroundColor Yellow
+
+    $FilesDir = Join-Path $OutputDir "files"
+    New-Item -ItemType Directory -Path $FilesDir -Force | Out-Null
+
+    $maxBytes = $MaxFileMB * 1MB
+    $manifest = @()
+    $copied   = 0
+    $skipped  = 0
+
+    # Directories any user — and any malware — can write to.
+    $huntPaths = @(
+        "$env:TEMP",
+        "$env:APPDATA",
+        "$env:LOCALAPPDATA\Temp",
+        "C:\Windows\Temp",
+        "C:\Users\Public",
+        "C:\ProgramData",
+        "C:\PerfLogs"
+    )
+
+    # Content types worth matching rules against. Kept aligned with
+    # SCANNABLE_EXTENSIONS in backend/app/yara_scanner.py — copying a file the
+    # scanner will refuse to read is pure waste.
+    $huntExtensions = @(
+        ".exe", ".dll", ".sys", ".scr", ".com", ".pif", ".cpl", ".ocx",
+        ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh",
+        ".bat", ".cmd", ".hta", ".jar", ".msi", ".lnk",
+        ".dat", ".bin", ".tmp"
+    )
+
+    foreach ($hp in $huntPaths) {
+        if (-not (Test-Path $hp)) { continue }
+
+        Get-ChildItem $hp -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.Length -gt 0 -and
+                $_.Length -le $maxBytes -and
+                ($huntExtensions -contains $_.Extension.ToLower() -or $_.Extension -eq "") -and
+                $_.LastWriteTime -gt (Get-Date).AddDays(-30)
+            } |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 300 | ForEach-Object {
+
+                try {
+                    $sha = (Get-FileHash $_.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+
+                    # Name each copy after its hash: identical files dedupe to
+                    # one, and an attacker-chosen filename can't influence
+                    # where we write. Extensionless files become .bin, which is
+                    # in SCANNABLE_EXTENSIONS — an empty suffix is not, so
+                    # without this the scanner would skip them.
+                    $ext = $_.Extension.ToLower()
+                    if (-not $ext) { $ext = ".bin" }
+                    $destName = "$sha$ext"
+                    $dest = Join-Path $FilesDir $destName
+
+                    if (-not (Test-Path $dest)) {
+                        Copy-Item $_.FullName -Destination $dest -Force -ErrorAction Stop
+                        $copied++
+                    }
+
+                    $manifest += @{
+                        stored_as     = $destName
+                        original_path = $_.FullName
+                        size          = $_.Length
+                        sha256        = $sha
+                        modified      = $_.LastWriteTime.ToString("o")
+                        created       = $_.CreationTime.ToString("o")
+                    }
+                }
+                catch { $skipped++ }
+            }
+    }
+
+    # The image of every non-Microsoft service. A BYOVD driver drop — the
+    # cpuz158_x64.sys pattern — leaves bytes nowhere else: it isn't recently
+    # modified, and it lives outside the usual hunt paths.
+    Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | ForEach-Object {
+        $svcName = $_.Name
+        $svcPath = $_.PathName
+        if (-not $svcPath) { return }
+
+        # Strip arguments and quotes down to the bare image path
+        if     ($svcPath -match '^\s*"([^"]+)"')            { $svcPath = $matches[1] }
+        elseif ($svcPath -match '^([^\s]+\.(exe|sys|dll))') { $svcPath = $matches[1] }
+
+        if ((Test-Path $svcPath) -and
+            ($svcPath -notlike "C:\Windows\System32\*") -and
+            ($svcPath -notlike "C:\Program Files\*")) {
+            try {
+                $fi = Get-Item $svcPath -ErrorAction Stop
+                if ($fi.Length -le $maxBytes -and $fi.Length -gt 0) {
+                    $sha = (Get-FileHash $svcPath -Algorithm SHA256 -ErrorAction Stop).Hash
+                    $ext = $fi.Extension.ToLower()
+                    if (-not $ext) { $ext = ".bin" }
+                    $destName = "$sha$ext"
+                    $dest = Join-Path $FilesDir $destName
+
+                    if (-not (Test-Path $dest)) {
+                        Copy-Item $svcPath -Destination $dest -Force -ErrorAction Stop
+                        $copied++
+                    }
+
+                    $manifest += @{
+                        stored_as     = $destName
+                        original_path = $svcPath
+                        size          = $fi.Length
+                        sha256        = $sha
+                        modified      = $fi.LastWriteTime.ToString("o")
+                        created       = $fi.CreationTime.ToString("o")
+                        source        = "service_image"
+                        service_name  = $svcName
+                    }
+                }
+            }
+            catch { $skipped++ }
+        }
+    }
+
+    # The manifest maps hash-named copies back to where they lived. Without it
+    # a YARA hit says "this file is malicious" but not "and it was installed as
+    # a service running out of C:\Windows\Temp".
+    $manifest | ConvertTo-Json -Depth 5 -Compress |
+        Out-File -Encoding UTF8 (Join-Path $OutputDir "collected_files_manifest.json")
+
+    $filesSize = (Get-ChildItem $FilesDir -File | Measure-Object -Property Length -Sum).Sum
+    Write-Host "      Copied $copied file(s), $([math]::Round($filesSize/1MB,1))MB ($skipped skipped)" -ForegroundColor Gray
+}
+
+# ═══════════════════════════════════════════
 # Compress & finish
 # ═══════════════════════════════════════════
 
@@ -745,7 +901,7 @@ Write-Host ""
 Write-Host "  [*] Collection complete" -ForegroundColor Green
 
 $fileCount = (Get-ChildItem $OutputDir -Filter "*.json").Count
-$totalSize = (Get-ChildItem $OutputDir | Measure-Object -Property Length -Sum).Sum
+$totalSize = (Get-ChildItem $OutputDir -Recurse -File | Measure-Object -Property Length -Sum).Sum
 
 Write-Host "  [*] Files: $fileCount artifacts, $([math]::Round($totalSize/1KB))KB total" -ForegroundColor Gray
 
