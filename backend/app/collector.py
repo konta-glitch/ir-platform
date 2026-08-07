@@ -722,45 +722,8 @@ class CollectorManager:
                     pass
                 break
 
-        # ── YARA content scanning of uploaded files ──
-        # Every serious DFIR tool scans file CONTENT against malware
-        # patterns, not just metadata. We scan executables/scripts straight
-        # from the ZIP bytes (no disk extraction needed). Each hit becomes a
-        # row in the 'yara_matches' artifact, which the detection engine's
-        # yara route turns into findings. 100% offline.
-        try:
-            from app.yara_scanner import YaraScanner
-            scanner = YaraScanner()
-            if scanner.available:
-                yara_matches = []
-                files_scanned = 0
-                for uf in upload_files:
-                    decoded = unquote(uf).replace("\\", "/")
-                    try:
-                        info = zf.getinfo(uf)
-                    except KeyError:
-                        continue
-                    if not scanner.should_scan(decoded, info.file_size):
-                        continue
-                    try:
-                        file_bytes = zf.read(uf)
-                    except Exception:
-                        continue
-                    files_scanned += 1
-                    for hit in scanner.scan_bytes(file_bytes, filename=decoded):
-                        hit["_source_file"] = decoded
-                        yara_matches.append(hit)
-
-                if yara_matches:
-                    data["yara_matches"] = yara_matches
-                    logger.info(
-                        f"YARA: {len(yara_matches)} match(es) across {files_scanned} "
-                        f"scanned file(s)"
-                    )
-                else:
-                    logger.info(f"YARA: no matches ({files_scanned} file(s) scanned)")
-        except Exception as e:
-            logger.warning(f"YARA scanning skipped: {e}")
+        # Content-scan any file bytes the collection carries.
+        self._scan_zip_with_yara(zf, names, data)
 
         # upload_files was already correctly identified above (decoded paths).
         # Of those, only EVTX and registry hives are parseable — filter first
@@ -918,7 +881,77 @@ class CollectorManager:
 
         # Parse EVTX / registry hives found anywhere in the ZIP.
         self._parse_binary_artifacts(zf, names, data)
+        # Content-scan any file bytes the collection carries.
+        self._scan_zip_with_yara(zf, names, data)
         return data
+
+    def _scan_zip_with_yara(self, zf: zipfile.ZipFile,
+                            names: list[str], data: dict) -> None:
+        """
+        Scan file content inside the ZIP against YARA rules, merging hits into
+        `data["yara_matches"]`.
+ 
+        Shared by the standard and Velociraptor parsers so BOTH collection
+        formats get content-based detection. Previously this ran only in the
+        Velociraptor path, which meant a standalone ir_collect.ps1 collection
+        was never content-scanned no matter what it contained.
+ 
+        Every serious DFIR tool matches file CONTENT against malware patterns,
+        not just metadata. We read straight from the ZIP bytes — no disk
+        extraction — and each hit becomes a row in the 'yara_matches' artifact,
+        which the detection engine's yara route turns into findings.
+        100% offline.
+ 
+        Filtering is delegated entirely to scanner.should_scan(), which knows
+        which paths and sizes are worth reading. That keeps the decision in one
+        place instead of duplicating path logic per parser.
+        """
+        try:
+            from app.yara_scanner import YaraScanner
+            scanner = YaraScanner()
+            if not scanner.available:
+                return
+ 
+            yara_matches = []
+            files_scanned = 0
+ 
+            for name in names:
+                if name.endswith("/"):
+                    continue
+                decoded = unquote(name).replace("\\", "/")
+                try:
+                    info = zf.getinfo(name)
+                except KeyError:
+                    continue
+                if not scanner.should_scan(decoded, info.file_size):
+                    continue
+                try:
+                    file_bytes = zf.read(name)
+                except Exception:
+                    continue
+ 
+                files_scanned += 1
+                for hit in scanner.scan_bytes(file_bytes, filename=decoded):
+                    hit["_source_file"] = decoded
+                    yara_matches.append(hit)
+ 
+            if yara_matches:
+                data["yara_matches"] = yara_matches
+                logger.info(
+                    f"YARA: {len(yara_matches)} match(es) across {files_scanned} "
+                    f"scanned file(s)"
+                )
+            elif files_scanned:
+                logger.info(f"YARA: no matches across {files_scanned} scanned file(s)")
+            else:
+                # Not an error: a metadata-only collection has nothing to scan.
+                # Run the collector with -CollectFiles to capture file bytes.
+                logger.info(
+                    "YARA: no scannable file content in this collection "
+                    "(metadata-only — re-run the collector with -CollectFiles)"
+                )
+        except Exception as e:
+            logger.warning(f"YARA scanning failed: {e}")
 
     def _parse_binary_artifacts(self, zf: zipfile.ZipFile,
                                  names: list[str], data: dict) -> None:
