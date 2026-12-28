@@ -62,6 +62,9 @@ class IncidentService:
             for data in self._db.list_incidents():
                 try:
                     inc = Incident(**data)
+                    # Nothing is running right after a start.
+                    if inc.raw_artifacts.get("analysis_state") == "running":
+                        inc.raw_artifacts["analysis_state"] = "interrupted"
                     self._incidents[inc.id] = inc
                 except Exception as exc:
                     logger.warning(f"Could not rehydrate incident {data.get('id')}: {exc}")
@@ -89,6 +92,14 @@ class IncidentService:
     def create(self, incident: Incident) -> Incident:
         if not incident.id:
             incident.id = str(uuid.uuid4())[:8]
+        earlier = self._incidents.get(incident.id)
+        if earlier:
+            # The full result replaces the early save; keep what the analyst did
+            # in the meantime.
+            incident.created_at = earlier.created_at
+            incident.analyst_notes = earlier.analyst_notes
+            incident.finding_triage = earlier.finding_triage
+            incident.status = earlier.status
         self._incidents[incident.id] = incident
         self._persist(incident)
         return incident
@@ -97,7 +108,8 @@ class IncidentService:
         return self._incidents.get(incident_id)
 
     def list_all(self) -> list[Incident]:
-        return list(self._incidents.values())
+        """Newest first. (Insertion order put a new incident last until restart.)"""
+        return sorted(self._incidents.values(), key=lambda i: i.created_at, reverse=True)
 
     def update(self, incident_id: str, **kwargs) -> Incident | None:
         incident = self._incidents.get(incident_id)

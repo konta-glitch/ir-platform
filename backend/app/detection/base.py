@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 # It's stamped into every analysis so a report makes clear which engine
 # produced it — and stale incidents (analyzed by an older build, then
 # re-viewed) are obvious instead of looking like a current result.
-ENGINE_VERSION = "2026.12.28-evidence-gates"
+ENGINE_VERSION = "2026.12.28.2-evidence-gates"
 
 
 # ══════════════════════════════════════════════════
@@ -114,7 +114,7 @@ SUSPICIOUS_CMDLINE = [
     # path (temp/programdata) and rarity raise the real signal.
     (r"anydesk|teamviewer|screenconnect|connectwise|splashtop|gotoassist|"
      r"logmein|remotepc|ammyy|ultraviewer|atera|syncro|datto\s?rmm|"
-     r"kaseya|n-?able|pulseway|jwrapper.*remote|netlock.*rmm|action1|"
+     r"kaseya|n-?able|pulseway|jwrapper|simplehelp|\\(?:simpleservice|elev_win)\.exe|netlock.*rmm|action1|"
      r"dwagent|dwservice|rustdesk|meshagent|mesh\s?central|tacticalrmm|"
      r"_rmm_|\\rmm\\|rmm_agent|rmm_v\d", "Remote access / RMM tool present", "medium"),
     # Exfiltration / staging
@@ -317,7 +317,9 @@ class DetectionEngine:
         # engine.findings and needs to see correlated_risk summary
         # findings (emitted here) to mention them in the narrative.
         from app.detection.risk_scoring import aggregate_process_risk
+        from app.detection.remote_access import detect_remote_access_overlap
         aggregate_process_risk(self)
+        detect_remote_access_overlap(self)
 
         behavioral = self._correlate_behavior()
         self._enrich_source_files(data)
@@ -355,6 +357,7 @@ class DetectionEngine:
         """
         seen: dict = {}
         deduped = []
+        merged_into: dict = {}
         for f in self.findings:
             key = (
                 f.get("title", ""), f.get("category", ""),
@@ -363,6 +366,7 @@ class DetectionEngine:
             )
             if key in seen:
                 first = seen[key]
+                merged_into[f["id"]] = first["id"]
                 first["occurrences"] = first.get("occurrences", 1) + 1
                 locs = first.setdefault("occurrence_locators", [])
                 loc = f.get("evidence", {}).get("locator")
@@ -378,6 +382,15 @@ class DetectionEngine:
             logger.info(f"Deduplicated {len(self.findings)} → {len(deduped)} findings "
                         f"({collapsed} duplicates collapsed)")
         self.findings = deduped
+
+        # Summary findings list the findings they rest on. Point them at the
+        # ones that are still there.
+        for f in deduped:
+            ids = f.get("evidence", {}).get("finding_ids")
+            if ids and merged_into:
+                kept = list(dict.fromkeys(merged_into.get(i, i) for i in ids))
+                f["evidence"]["finding_ids"] = kept
+                f["description"] = f["description"].replace(", ".join(ids), ", ".join(kept))
 
     def _enrich_source_files(self, data: dict):
         """Add the originating file path to each finding's evidence."""

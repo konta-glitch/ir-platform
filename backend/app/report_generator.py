@@ -101,6 +101,19 @@ def _build_mitre_coverage(findings: list, mitre_techniques: list) -> dict:
     }
 
 
+def _state_note(raw: dict) -> str:
+    """Why this report has no language-model part, if it has none."""
+    return {
+        "running": "The local language model is still working. The narrative, the review "
+                   "and the recommendations will be added when it finishes.",
+        "interrupted": "The backend was restarted before the local language model "
+                       "finished. The detection findings are complete; the narrative and "
+                       "the recommendations are missing. Run the analysis again to get them.",
+        "failed": "The language-model part failed: " + str(raw.get("analysis_error", ""))
+                  + ". The detection findings are complete.",
+    }.get(raw.get("analysis_state", ""), "")
+
+
 def generate_report(incident: Incident) -> dict:
     """Generate a structured report from an incident."""
     a = incident.analysis
@@ -163,6 +176,10 @@ def generate_report(incident: Incident) -> dict:
         "review_summary": incident.raw_artifacts.get("review_summary", {}),
         "ungrounded_llm_output": incident.raw_artifacts.get("ungrounded_llm_output", []),
         "cloud_blocked": e.blocked_reason if e else "",
+        "cloud_used": bool((e and (e.sent_to_cloud or e.cloud_responded))
+                           or (a and ("cloud" in a.analyzed_by or a.cloud_enrichments))),
+        "analysis_state": incident.raw_artifacts.get("analysis_state", "complete"),
+        "analysis_state_note": _state_note(incident.raw_artifacts),
         "mitre_coverage": mitre_coverage,
         "anonymization": {
             "total_redacted": len(incident.anonymization_mappings),
@@ -267,6 +284,9 @@ def generate_markdown(incident: Incident) -> str:
     if m["affected_hosts"]:
         lines.append(f"**Affected hosts:** {', '.join(m['affected_hosts'])}")
     lines.append("")
+
+    if r["analysis_state_note"]:
+        lines += [f"> **Not complete.** {r['analysis_state_note']}", ""]
 
     # Executive Summary
     lines.append("---")
@@ -383,6 +403,10 @@ def generate_markdown(incident: Incident) -> str:
                 lines.append(f"- {cat}: {count}")
     elif r.get("cloud_blocked"):
         lines.append(f"**Nothing was sent to the cloud.** {r['cloud_blocked']}")
+    elif r.get("cloud_used"):
+        lines.append("**Knowledge gaps were sent to the cloud, and nothing in them was "
+                     "recognized as an identifier.** If that is unexpected, check the "
+                     "questions in this report for names of people, hosts or companies.")
     else:
         lines.append("No data was sent to the cloud — analysis ran entirely "
                      "on-device, so no anonymization was needed.")

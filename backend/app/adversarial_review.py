@@ -26,6 +26,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
+import time
 from collections import Counter
 from typing import Awaitable, Callable
 
@@ -43,8 +45,9 @@ findings below. Your job is to try to REFUTE each one using ONLY the evidence gi
 For each finding decide:
 - SUPPORTED: the evidence shows what the finding states, and you found no innocent
   explanation that fits it better.
-- CONTRADICTED: something in the evidence shows the finding is wrong. Copy that part
-  word for word into "quote".
+- CONTRADICTED: something in the evidence shows the finding is wrong. Copy a short
+  part of it (at most 100 characters) word for word into "quote". Pick a part without
+  quotation marks.
 - UNVERIFIABLE: the evidence given is not enough to decide.
 
 Rules:
@@ -91,6 +94,45 @@ def _describe(finding: dict, evidence: str) -> str:
     return "\n".join(lines)
 
 
+_FIELDS = ("finding_id", "verdict", "innocent_explanation", "reason", "quote", "check_next")
+
+
+def read_reviews(reply: str, parse: Callable[[str], dict]) -> list[dict]:
+    """The reviews in a model reply.
+
+    Models paste evidence into "quote" without escaping the quotation marks in
+    it. That breaks the JSON of the whole batch, and a generic repair then
+    returns some object from inside the evidence. The field names are known, so
+    read the values between them instead."""
+    text = (reply or "").rsplit("</think>", 1)[-1]
+
+    def valid(data) -> list[dict]:
+        items = data.get("reviews") if isinstance(data, dict) else None
+        return [i for i in items if isinstance(i, dict) and i.get("finding_id")] \
+            if isinstance(items, list) else []
+
+    start, end = text.find("{"), text.rfind("}")
+    if start >= 0:
+        try:
+            found = valid(json.loads(text[start:end + 1]))
+            if found:
+                return found
+        except ValueError:
+            pass
+
+    marks = list(re.finditer(r'"(%s)"\s*:\s*"' % "|".join(_FIELDS), text))
+    items: list[dict] = []
+    for mark, following in zip(marks, marks[1:] + [None]):
+        value = text[mark.end():following.start() if following else len(text)]
+        value = re.sub(r'"\s*[,}\]\s{]*(```)?\s*$', "", value)
+        if mark.group(1) == "finding_id":
+            items.append({})
+        if items:
+            items[-1].setdefault(mark.group(1), value.replace('\\"', '"').replace("\\\\", "\\"))
+    items = [i for i in items if i.get("verdict", "").strip().upper() in VERDICTS]
+    return items or valid(parse(text) or {})
+
+
 def _squash(text: str) -> str:
     return " ".join(str(text).replace("\\\\", "\\").lower().split())
 
@@ -132,6 +174,7 @@ async def review_findings(
     batch_size: int = 4,
     max_findings: int = 40,
     concurrency: int = 2,
+    time_limit: float = 1200.0,
     progress: Callable[[str], None] | None = None,
 ) -> dict:
     """Review the most serious findings in place. Never raises: when the model
@@ -149,6 +192,7 @@ async def review_findings(
     batches = [chosen[i:i + batch_size] for i in range(0, len(chosen), batch_size)]
     gate = asyncio.Semaphore(max(1, concurrency))
     done = 0
+    deadline = time.monotonic() + time_limit
 
     async def run(batch: list[dict]) -> None:
         nonlocal done
@@ -158,12 +202,17 @@ async def review_findings(
         by_id: dict = {}
         async with gate:
             try:
-                reply = parse(await ask(SYSTEM_PROMPT, prompt)) or {}
-                items = reply.get("reviews") if isinstance(reply, dict) else None
-                by_id = {str(i.get("finding_id", "")).strip("[] "): i
-                         for i in items or [] if isinstance(i, dict)}
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError
+                reply = await asyncio.wait_for(ask(SYSTEM_PROMPT, prompt), left)
+                by_id = {str(i["finding_id"]).strip("[] "): i
+                         for i in read_reviews(reply, parse)}
                 if not by_id:
                     problem = "the model gave no readable review"
+            except TimeoutError:
+                problem = "the time limit was reached"
+                logger.warning(f"Adversarial review: no answer in time for {list(texts)}")
             except Exception as e:
                 problem = f"the model call failed ({type(e).__name__})"
                 logger.warning(f"Adversarial review batch failed: {e}")

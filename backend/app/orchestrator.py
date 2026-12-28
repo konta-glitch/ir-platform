@@ -28,15 +28,17 @@ from datetime import datetime
 from app.config import get_settings
 from app.database import get_db
 from app.models import (
+    AnalysisResult,
     AnalyzeRequest,
     Incident,
     IncidentStatus,
     PipelineStats,
+    Severity,
 )
 from app.adversarial_review import review_findings
 from app.anonymizer import AnonymizationIncomplete, Anonymizer
 from app.confidence_tiers import assign_tiers, recount
-from app.finding_gates import gate_narrative, ground_analysis
+from app.finding_gates import gate_narrative, ground_analysis, timeline_from_findings
 from app.local_analyzer import LocalAnalyzer
 from app.cloud_escalator import CloudEscalator
 from app.detection_engine import DetectionEngine, build_llm_context, ENGINE_VERSION
@@ -85,9 +87,76 @@ class Orchestrator:
         """
         Main pipeline entry point (collector upload / path-based collection).
         """
+        request = request.model_copy(
+            update={"incident_id": request.incident_id or str(uuid.uuid4())[:8]})
+        try:
+            return await self._analyze_structured(structured_data, request, job_id, evidence)
+        except Exception as exc:
+            # The findings were saved before the language model started. Keep
+            # them, and say why the rest is missing.
+            incident = self.incidents.get(request.incident_id)
+            if incident and incident.raw_artifacts.get("analysis_state") == "running":
+                incident.raw_artifacts["analysis_state"] = "failed"
+                incident.raw_artifacts["analysis_error"] = f"{type(exc).__name__}: {exc}"[:500]
+                self.incidents.update(incident.id)
+            raise
+
+    def _save_findings_early(self, incident_id: str, request: AnalyzeRequest,
+                             structured_data: dict,
+                             detection_result: dict, correlation_result: dict,
+                             evidence: dict | None) -> None:
+        """Store the incident as soon as detection is done. The language model
+        needs from minutes to an hour, and until now nothing was in the list —
+        or kept, if it was interrupted — before it finished."""
+        analysis = AnalysisResult(
+            summary=("Automated detection has finished and its findings are below. The "
+                     "local language model has not finished its part yet, so the "
+                     "narrative, the review and the recommendations are missing."),
+            severity=Severity.INFO, overall_confidence=0.0)
+        analysis = IncidentService.elevate_severity(analysis, detection_result)
+        analysis = IncidentService.merge_detection_findings(analysis, detection_result)
+        analysis.timeline = timeline_from_findings(
+            detection_result["findings"], structured_data)
+        self.incidents.create(Incident(
+            id=incident_id, title=request.title, status=IncidentStatus.TRIAGE,
+            severity=analysis.severity, analysis=analysis,
+            evidence_integrity=evidence or {}, engine_version=ENGINE_VERSION,
+            analyzed_at=datetime.utcnow().isoformat(),
+            raw_artifacts={
+                "analysis_state": "running",
+                **self._detection_artifacts(detection_result, correlation_result),
+            },
+        ))
+
+    @staticmethod
+    def _detection_artifacts(detection_result: dict, correlation_result: dict) -> dict:
+        findings = detection_result["findings"]
+        return {
+            "evidence_tiers":             recount(findings),
+            "detection_summary":          detection_result["behavioral_summary"],
+            "detection_findings":         findings[:2000],
+            "detection_findings_total":   len(findings),
+            "detection_statistics":       detection_result["statistics"],
+            "coverage":                   detection_result.get("coverage", {}),
+            "timeline_clusters":          correlation_result.get("timeline_clusters", [])[:20],
+            "suspicious_chains":          correlation_result.get("suspicious_chains", [])[:30],
+            "frequency_summary":          correlation_result.get("frequency_summary", {}),
+            "timeline":                   correlation_result.get("timeline", [])[:200],
+            "entity_graph":               correlation_result.get("entity_graph", {"nodes": [], "edges": []}),
+            "engine_version":             ENGINE_VERSION,
+            "analyzed_at":                datetime.utcnow().isoformat(),
+        }
+
+    async def _analyze_structured(
+        self,
+        structured_data: dict,
+        request: AnalyzeRequest,
+        job_id: str | None,
+        evidence: dict | None,
+    ) -> tuple[Incident, PipelineStats]:
         from app.progress import get_tracker
         tracker  = get_tracker()
-        incident_id = request.incident_id or str(uuid.uuid4())[:8]
+        incident_id = request.incident_id
         tracer = PipelineTracer(logger, trace_id=incident_id)
         stats  = PipelineStats()
 
@@ -144,6 +213,9 @@ class Orchestrator:
             await asyncio.to_thread(
                 assign_tiers, detection_result["findings"], structured_data)
 
+        self._save_findings_early(incident_id, request, structured_data,
+                                  detection_result, correlation_result, evidence)
+
         # ── Step 1c: A second examiner tries to refute the serious ones ───────
 
         review_summary: dict = {}
@@ -161,6 +233,7 @@ class Orchestrator:
                     batch_size=settings.review_batch_size,
                     max_findings=settings.review_max_findings,
                     concurrency=settings.narrative_concurrency,
+                    time_limit=settings.review_time_limit,
                     progress=lambda text: _progress("llm_analysis", text),
                 )
 
@@ -185,7 +258,12 @@ class Orchestrator:
 
         # Before the engine's own IOCs are merged in: those are real by
         # construction, the model's have to be checked.
-        ungrounded = ground_analysis(analysis, detection_context + "\n" + request.context)
+        ungrounded = ground_analysis(analysis, detection_context + "\n" + request.context,
+                                     detection_result["findings"])
+        # The model mixes up which time belongs to which event, so the timeline
+        # comes from the evidence itself.
+        analysis.timeline = timeline_from_findings(
+            detection_result["findings"], structured_data)
 
         stats.local_analysis_confidence = analysis.overall_confidence
         stats.gaps_found                = escalation_decision.total_gaps_found
@@ -242,23 +320,12 @@ class Orchestrator:
             engine_version = ENGINE_VERSION,
             analyzed_at   = datetime.utcnow().isoformat(),
             raw_artifacts = {
-                "evidence_tiers":             recount(all_findings),
+                **self._detection_artifacts(detection_result, correlation_result),
+                "analysis_state":             "complete",
                 "review_summary":             review_summary,
                 "ungrounded_llm_output":      ungrounded,
-                "detection_summary":          detection_result["behavioral_summary"],
-                "detection_findings":         all_findings[:2000],
-                "detection_findings_total":   len(all_findings),
-                "detection_statistics":       detection_result["statistics"],
-                "coverage":                   detection_result.get("coverage", {}),
-                "timeline_clusters":          correlation_result.get("timeline_clusters", [])[:20],
-                "suspicious_chains":          correlation_result.get("suspicious_chains", [])[:30],
-                "frequency_summary":          correlation_result.get("frequency_summary", {}),
-                "timeline":                   correlation_result.get("timeline", [])[:200],
-                "entity_graph":               correlation_result.get("entity_graph", {"nodes": [], "edges": []}),
                 "pipeline_trace":             tracer.summary(),
                 "attack_narrative":           narrative,
-                "engine_version":             ENGINE_VERSION,
-                "analyzed_at":                datetime.utcnow().isoformat(),
             },
         )
         self.incidents.create(incident)

@@ -57,6 +57,7 @@ backend/app/
 │
 ├── confidence_tiers.py     # How well each finding is proven (CONFIRMED … SUSPECTED)
 ├── adversarial_review.py   # Second LLM pass that tries to refute serious findings
+├── investigation_chain.py  # Evidence → finding → review → conclusion, as a graph
 ├── finding_gates.py        # Checks in code on what the LLM claims
 ├── forensic_knowledge.py   # What each artifact proves (sheets in knowledge/)
 ├── evidence_store.py       # Hashing, read-only storage, verification of evidence

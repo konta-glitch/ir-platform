@@ -340,6 +340,8 @@ async def _run_collection_analysis(job_id: str, collection_path: str,
             },
             "incident_id": incident.id,
             "analysis": incident.analysis.model_dump() if incident.analysis else None,
+            "escalation": (incident.escalation.model_dump(exclude={"anonymization_mappings"})
+                           if incident.escalation else None),
             "stats": stats.model_dump(),
         })
         logger.info(f"[{job_id}] Analysis complete: incident {incident.id}")
@@ -496,6 +498,16 @@ async def get_incident_graph(incident_id: str):
         raise HTTPException(404, "Incident not found")
     graph = incident.raw_artifacts.get("entity_graph", {"nodes": [], "edges": []})
     return graph
+
+
+@app.get("/api/incidents/{incident_id}/chain")
+async def get_investigation_chain(incident_id: str, all: bool = False):
+    """How the evidence leads to the conclusion (see investigation_chain.py)."""
+    from app.investigation_chain import build_chain
+    incident = orchestrator.get_incident(incident_id)
+    if not incident:
+        raise HTTPException(404, "Incident not found")
+    return build_chain(incident, show_all=all)
 
 
 @app.get("/api/incidents/{incident_id}/investigation")
@@ -688,8 +700,15 @@ async def upload_disk_image(file: UploadFile = File(...)):
 
 @app.get("/api/incidents")
 async def list_incidents():
+    """Newest first, without findings and raw data (that is /incidents/{id})."""
     incs = orchestrator.list_incidents()
-    return {"incidents": [i.model_dump() for i in incs], "count": len(incs)}
+    return {"count": len(incs), "incidents": [{
+        **i.model_dump(include={"id", "title", "status", "severity", "created_at",
+                                "updated_at", "affected_hosts", "engine_version"}),
+        "analysis": {"analyzed_by": i.analysis.analyzed_by} if i.analysis else None,
+        "analysis_state": i.raw_artifacts.get("analysis_state", "complete"),
+        "findings": i.raw_artifacts.get("detection_findings_total"),
+    } for i in incs]}
 
 
 @app.get("/api/incidents/{incident_id}")

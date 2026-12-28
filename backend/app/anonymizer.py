@@ -142,7 +142,7 @@ PATTERNS = [
 
     # ── Paths ──
     ("unc_path", r"\\\\[A-Za-z0-9._-]+(?:\\[A-Za-z0-9$._\\ -]+)+", 0),
-    ("user_path_win", r"[A-Za-z]:\\{1,2}[Uu]sers\\{1,2}([A-Za-z0-9._-]+)", 0),
+    ("user_path_win", r"[A-Za-z]:[\\/]{1,2}[Uu]sers[\\/]{1,2}([A-Za-z0-9._-]+)", 0),
     ("user_path_linux", r"/home/([a-z_][a-z0-9_-]{0,30})", 0),
     ("registry_user",
      r"(?:HKEY_USERS|HKU)\\(?:S-1-5-21-[\d-]+|[A-Za-z0-9._-]+)", 0),
@@ -272,7 +272,7 @@ class Anonymizer:
                 return True
         if category == "user_path_win":
             # Extract username from match
-            m = re.search(r'[Uu]sers\\{1,2}([A-Za-z0-9._-]+)', value)
+            m = re.search(r'[Uu]sers[\\/]{1,2}([A-Za-z0-9._-]+)', value)
             if m and m.group(1).upper() in {"PUBLIC", "DEFAULT", "ALL", "DEFAULTAPPPOOL"}:
                 return True
         if category == "user_path_linux":

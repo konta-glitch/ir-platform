@@ -17,6 +17,7 @@ import re
 from collections import defaultdict, Counter
 
 from app.detection.base import SUSPICIOUS_CMDLINE
+from app.detection.event_sources import from_expected_log
 
 BRUTE_FORCE_THRESHOLD = 5  # failed logons from same source
 
@@ -81,6 +82,9 @@ def detect_eventlogs(engine, key: str, rows: list[dict]) -> None:
             )
         # Event 104 in any other channel (Diagnosis-Scripted, etc.) is
         # routine and intentionally NOT flagged.
+
+        elif not from_expected_log(eid, event):
+            continue  # same number, different event
 
         elif eid == 4720:  # New account
             engine._add_finding(

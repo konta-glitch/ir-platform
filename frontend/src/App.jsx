@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
+import InvestigationChain from "./InvestigationChain.jsx";
 
 const API = "/api";
 
@@ -334,12 +335,24 @@ function EscalationView({ escalation, incidentId }) {
 
 // ── Analysis Results ──
 
-function AnalysisView({ result }) {
+function AnalysisView({ result, onOpen }) {
   const a = result?.analysis;
   if (!a) return null;
+  const id = result.incident_id || result.incident?.id;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      {id && (
+        <Card style={{ display: "flex", flexWrap: "wrap", gap: 12, justifyContent: "space-between", alignItems: "center", borderLeft: `3px solid ${C.green}` }}>
+          <div>
+            <div style={{ fontSize: 14, fontWeight: 500 }}>Analysis finished: incident <code>{id}</code></div>
+            <div style={{ fontSize: 12, color: C.muted, marginTop: 4 }}>
+              This page is only a summary. All findings, the investigation chain and the download are in the full report.
+            </div>
+          </div>
+          <Btn variant="primary" onClick={() => onOpen?.(id)}>Open full report</Btn>
+        </Card>
+      )}
       <StatsBar stats={result.stats} escalation={result.escalation} />
 
       {/* Summary */}
@@ -593,6 +606,15 @@ function ReportView({ incidentId, onBack }) {
   };
   useEffect(loadReport, [incidentId]);
 
+  // While the language model still works, look for the finished report.
+  const running = report?.analysis_state === "running";
+  const [mode, setMode] = useState("report");
+  useEffect(() => {
+    if (!running) return;
+    const iv = setInterval(loadReport, 20000);
+    return () => clearInterval(iv);
+  }, [running, incidentId]);
+
   // Load any previously-run investigation
   useEffect(() => {
     fetch(`${API}/incidents/${incidentId}/investigation`)
@@ -660,18 +682,37 @@ function ReportView({ incidentId, onBack }) {
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       {/* Header (full width) */}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <Btn variant="ghost" onClick={onBack}>← Back</Btn>
+        <Btn variant="ghost" onClick={onBack}>← All incidents</Btn>
+        <div role="tablist" style={{ display: "flex", gap: 4, padding: 4, borderRadius: 10, background: C.surface, border: `1px solid ${C.border}` }}>
+          {[["report", "Report"], ["chain", "Investigation chain"]].map(([key, text]) => (
+            <button key={key} role="tab" aria-selected={mode === key} onClick={() => setMode(key)} style={{
+              padding: "6px 16px", borderRadius: 7, border: "none", fontSize: 13, cursor: "pointer",
+              fontWeight: mode === key ? 600 : 400,
+              background: mode === key ? C.accentDim : "transparent", color: mode === key ? "#fff" : C.muted,
+            }}>{text}</button>
+          ))}
+        </div>
         <a href={`${API}/incidents/${incidentId}/report/download`} download
           style={{ padding: "6px 14px", borderRadius: 8, fontSize: 12, background: C.accentDim, color: "#fff", textDecoration: "none" }}>
           Download report (.md)
         </a>
       </div>
 
+      {report.analysis_state_note && (
+        <Card style={{ borderLeft: `3px solid ${C.amber}`, fontSize: 13, lineHeight: 1.6 }}>
+          <strong>This report is not complete yet.</strong> {report.analysis_state_note}
+        </Card>
+      )}
+
+      {mode === "chain" && (
+        <InvestigationChain incidentId={incidentId} refreshKey={`${report.analysis_state}-${investigation?.step_count ?? 0}`} />
+      )}
+
       {/* Two-column workspace: report on the left, sticky agent chat on the
           right so the analyst can read findings and ask the agent without
           scrolling between them. Collapses to one column on narrow screens. */}
       <div className="ir-workspace" style={{
-        display: "grid", gridTemplateColumns: "minmax(0, 1fr) 380px",
+        display: mode === "chain" ? "none" : "grid", gridTemplateColumns: "minmax(0, 1fr) 380px",
         gap: 16, alignItems: "start",
       }}>
         {/* LEFT: report content */}
@@ -687,7 +728,9 @@ function ReportView({ incidentId, onBack }) {
           <span style={{ padding: "3px 12px", borderRadius: 20, fontSize: 11, background: C.surface2, color: C.muted }}>Status: {m.status}</span>
           <span style={{ padding: "3px 12px", borderRadius: 20, fontSize: 11, background: m.analyzed_by === "local" ? "#04342C" : "#042C53", color: m.analyzed_by === "local" ? C.green : C.blue }}>{m.analyzed_by}</span>
         </div>
-        <div style={{ fontSize: 11, color: C.dim, marginTop: 10 }}>Generated: {m.generated_at}</div>
+        <div style={{ fontSize: 12, color: C.muted, marginTop: 10 }}>
+          Analyzed {when(m.analyzed_at !== "unknown" ? m.analyzed_at : m.created_at)} · engine {m.engine_version} · incident {m.incident_id}
+        </div>
       </Card>
 
       {/* Executive Summary */}
@@ -1798,6 +1841,19 @@ function EntityGraph({ incidentId }) {
 
 // ── Incident List ──
 
+// The backend sends UTC without a zone.
+const when = (value) => {
+  if (!value) return "";
+  const d = new Date(/[zZ]|[+-]\d\d:\d\d$/.test(value) ? value : `${value}Z`);
+  return isNaN(d) ? value : d.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+};
+
+const STATE = {
+  running: { text: "AI analysis in progress", c: C.amber },
+  interrupted: { text: "AI analysis interrupted", c: C.coral },
+  failed: { text: "AI analysis failed", c: C.coral },
+};
+
 function IncidentList({ incidents, onSelect, onDelete }) {
   const [deleting, setDeleting] = useState(null);
 
@@ -1819,14 +1875,18 @@ function IncidentList({ incidents, onSelect, onDelete }) {
   );
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-      {incidents.map(inc => (
+      {incidents.map((inc, i) => (
         <Card key={inc.id} style={{ cursor: "pointer", padding: "12px 16px" }}
           onClick={() => onSelect(inc)}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <div>
-              <div style={{ fontSize: 14, fontWeight: 500 }}>{inc.title}</div>
-              <div style={{ display: "flex", gap: 10, marginTop: 4, alignItems: "center", fontSize: 11, color: C.dim }}>
+              <div style={{ fontSize: 14, fontWeight: 500, overflowWrap: "anywhere" }}>{inc.title}</div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginTop: 4, alignItems: "center", fontSize: 12, color: C.muted }}>
+                <span style={{ color: C.text }}>{when(inc.created_at)}</span>
+                {i === 0 && incidents.length > 1 && <span style={{ color: C.green, fontWeight: 600 }}>newest</span>}
                 <code>{inc.id}</code>
+                {inc.findings != null && <span>{inc.findings} findings</span>}
+                {STATE[inc.analysis_state] && <span style={{ color: STATE[inc.analysis_state].c }}>{STATE[inc.analysis_state].text}</span>}
                 <span style={{
                   width: 6, height: 6, borderRadius: "50%",
                   background: inc.status === "closed" ? C.dim : C.green,
@@ -2368,11 +2428,12 @@ export default function App() {
   useEffect(() => {
     fetchHealth();
     fetchIncidents();
-    const iv = setInterval(fetchHealth, 30000);
+    const iv = setInterval(() => { fetchHealth(); fetchIncidents(); }, 30000);
     return () => clearInterval(iv);
   }, []);
 
   const handleResult = (data) => { setResult(data); fetchIncidents(); };
+  const openReport = (id) => { setSelected({ id }); setTab(3); fetchIncidents(); window.scrollTo(0, 0); };
 
   return (
     <div style={{ maxWidth: 1400, margin: "0 auto", padding: "12px 24px", minHeight: "100vh" }}>
@@ -2403,21 +2464,21 @@ export default function App() {
       {tab === 0 && (
         <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
           <ManualPanel onResult={handleResult} />
-          {result && <AnalysisView result={result} />}
+          {result && <AnalysisView result={result} onOpen={openReport} />}
         </div>
       )}
 
       {tab === 1 && (
         <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
           <CollectorPanel onResult={handleResult} />
-          {result?.analysis && result?.incident_id && <AnalysisView result={result} />}
+          {result?.analysis && result?.incident_id && <AnalysisView result={result} onOpen={openReport} />}
         </div>
       )}
 
       {tab === 2 && (
         <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
           <ImagePanel onResult={handleResult} />
-          {result?.analysis && result?.incident_id && <AnalysisView result={result} />}
+          {result?.analysis && result?.incident_id && <AnalysisView result={result} onOpen={openReport} />}
         </div>
       )}
 

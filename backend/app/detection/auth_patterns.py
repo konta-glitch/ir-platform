@@ -20,6 +20,8 @@ from collections import defaultdict
 from datetime import datetime
 from typing import Any
 
+from app.detection.event_sources import from_expected_log
+
 # Off-hours window for flagging privileged logons — configurable
 # heuristic, not a hard rule (legitimate on-call/global-team activity
 # happens at all hours, so this is a lead not a verdict).
@@ -69,7 +71,7 @@ def detect_auth_patterns(engine, key: str, rows: list[dict]) -> None:
             eid = int(eid) if eid else None
         except (ValueError, TypeError):
             eid = None
-        if eid not in (4624, 4625):
+        if eid not in (4624, 4625) or not from_expected_log(eid, row):
             continue
 
         account = (row.get("TargetUserName") or row.get("account") or

@@ -51,6 +51,9 @@ ALLOWLIST_PATHS = [
 # Rule: only suppress from frequency_outlier — these paths are still
 # checked by YARA and other detectors. A genuine malware DLL placed inside
 # the Slack directory would still be caught.
+_EXECUTABLE_RE = re.compile(
+    r"\.(?:exe|dll|sys|scr|com|pif|cpl|ocx|bat|cmd|ps1|vbs|vbe|js|jse|wsf|hta|msi|jar)\b", re.I)
+
 LEGITIMATE_APPDATA_APPS = [
     # Communication
     r"\\local\\slack\\",
@@ -892,6 +895,9 @@ class CorrelationEngine:
         rare_paths = [(p, c) for p, c in proc_paths.items() if c == 1]
         suspicious_rare = []
         for path, count in rare_paths:
+            # Shortcuts and folders are listed under "Path" too
+            if not _EXECUTABLE_RE.search(path):
+                continue
             # Skip allowlisted paths
             if any(re.search(allow, path) for allow in ALLOWLIST_PATHS):
                 continue

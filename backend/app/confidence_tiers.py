@@ -25,6 +25,7 @@ from functools import lru_cache
 
 import yaml
 
+from app.detection.event_sources import from_expected_log
 from app.forensic_knowledge import KNOWLEDGE_DIR, note_for
 
 logger = logging.getLogger(__name__)
@@ -102,7 +103,10 @@ def evidence_class(artifact: str, row: dict | None) -> str:
     row = row if isinstance(row, dict) else {}
     eid = row.get("event_id") or row.get("EventID") or row.get("Id") or ""
     source = f"{artifact} {row.get('channel') or ''} {row.get('provider') or ''}".lower()
-    return _event_class("sysmon" in source, str(eid))
+    is_sysmon = "sysmon" in source
+    if not is_sysmon and str(eid).isdigit() and not from_expected_log(int(eid), row):
+        return "event"
+    return _event_class(is_sysmon, str(eid))
 
 
 # ── What a finding or row is about ────────────────────────────────────────

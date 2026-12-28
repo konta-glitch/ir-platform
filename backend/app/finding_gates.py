@@ -15,12 +15,16 @@ The implementation is our own.
   unknown_ids / mark_unknown_ids    — finding ids that do not exist
   gate_narrative                    — the LLM-written attack narrative
   ground_analysis                   — IOCs and techniques from the LLM analysis
+  timeline_from_findings            — event times, taken from the evidence only
 """
 from __future__ import annotations
 
 import logging
 import re
 from typing import Any, Iterable
+
+from app.confidence_tiers import TIER_CONFIDENCE
+from app.models import TimelineEntry
 
 logger = logging.getLogger(__name__)
 
@@ -214,7 +218,15 @@ def gate_narrative(narrative: dict, findings: list[dict]) -> dict:
 _TECHNIQUE_RE = re.compile(r"^T\d{4}(?:\.\d{3})?$")
 
 
-def ground_analysis(analysis, evidence_text: str) -> list[str]:
+def _best_tier(value: str, findings: list[dict]) -> str | None:
+    """The strongest tier among findings whose evidence contains this value."""
+    from app.confidence_tiers import TIERS
+    found = [f["tier"] for f in findings if f.get("tier") in TIERS
+             and value in _text([f.get("title"), f.get("evidence")]).lower().replace("\\\\", "\\")]
+    return min(found, key=TIERS.index) if found else None
+
+
+def ground_analysis(analysis, evidence_text: str, findings: list[dict] = ()) -> list[str]:
     """Every IOC must literally appear in what the model was shown. One that
     does not is kept, but as unverified: not malicious, low confidence."""
     haystack = evidence_text.lower().replace("\\\\", "\\")
@@ -224,12 +236,28 @@ def ground_analysis(analysis, evidence_text: str) -> list[str]:
         # Undo common defanging: hxxp, 1.2.3[.]4
         value = value.replace("[.]", ".").replace("hxxp", "http")
         if value and value in haystack:
+            # The model may not be surer than the evidence is.
+            tier = _best_tier(value, findings)
+            cap = TIER_CONFIDENCE.get(tier)
+            if cap is not None:
+                ioc.confidence = min(ioc.confidence, cap)
+                if ioc.malicious and tier not in ("CONFIRMED", "LIKELY"):
+                    ioc.malicious = False
+                    ioc.confidence_reason = (f"Evidence is only {tier}, so not called malicious. "
+                                             + (ioc.confidence_reason or "")).strip()
             continue
         ioc.malicious = False
         ioc.confidence = min(ioc.confidence, 0.1)
         ioc.confidence_reason = ("Not found in the evidence given to the model — "
                                  "unverified, do not act on it. " + (ioc.confidence_reason or "")).strip()
         notes.append(f"IOC not in evidence: {ioc.value[:80]}")
+    # The same thing listed twice: keep the entry the model was surest of.
+    unique: dict = {}
+    for ioc in analysis.iocs:
+        key = (ioc.type or "", (ioc.value or "").strip().lower())
+        if key not in unique or ioc.confidence > unique[key].confidence:
+            unique[key] = ioc
+    analysis.iocs = list(unique.values())
     kept = []
     for tech in analysis.mitre_techniques:
         if _TECHNIQUE_RE.match((tech.technique_id or "").strip().upper()):
@@ -240,3 +268,45 @@ def ground_analysis(analysis, evidence_text: str) -> list[str]:
     if notes:
         logger.warning(f"LLM analysis: {len(notes)} ungrounded item(s): {notes[:5]}")
     return notes
+
+
+# ── Timeline ──────────────────────────────────────────────────────────────
+
+_TIME_FIELDS = ("timestamp", "last_run", "last_execution", "first_run", "created",
+                "si_created", "start_time", "install_time", "time")
+_TIME_RE = re.compile(r"^(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d)")
+
+
+def timeline_from_findings(findings: list[dict], structured_data: dict | None = None,
+                           limit: int = 40) -> list[TimelineEntry]:
+    """Critical, high and medium findings whose evidence has a time, in order.
+
+    A finding without a time in its evidence (a YARA match on a file, say) is
+    left out rather than placed at the time of the collection."""
+    order = {"critical": 0, "high": 1, "medium": 2}
+    entries = []
+    for f in findings:
+        if f.get("severity") not in order:
+            continue
+        ev = f.get("evidence") if isinstance(f.get("evidence"), dict) else {}
+        sources = [s for s in ev.get("samples") or [] if isinstance(s, dict)] or [ev]
+        rows = (structured_data or {}).get(f.get("artifact", ""))
+        idx = ev.get("row_index")
+        if isinstance(rows, list) and isinstance(idx, int) and 0 <= idx < len(rows) \
+                and isinstance(rows[idx], dict) and rows[idx].get("event_id"):
+            sources.append({"timestamp": rows[idx].get("timestamp")})
+        times = []
+        for source in sources:
+            hits = (_TIME_RE.match(str(source.get(field) or "")) for field in _TIME_FIELDS)
+            times += [f"{m.group(1)} {m.group(2)}" for m in hits if m][:1]
+        if not times:
+            continue
+        count = ev.get("attempt_count") or f.get("occurrences", 1)
+        note = f"[{f.get('id')}] {f.get('severity')}, evidence {f.get('tier', 'not graded')}"
+        if count and count > 1:
+            note += f"; time of one example, {count} occurrences in total"
+        entries.append((order[f["severity"]], TimelineEntry(
+            timestamp=min(times), event=str(f.get("title", "")),
+            source=str(f.get("artifact", "")), significance=note)))
+    entries.sort(key=lambda e: (e[0], e[1].timestamp))
+    return sorted((e[1] for e in entries[:limit]), key=lambda e: e.timestamp)

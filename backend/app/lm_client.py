@@ -8,6 +8,7 @@ Handles:
   - Model listing and health checks
 """
 
+import asyncio
 import json
 import logging
 from typing import Any
@@ -17,6 +18,23 @@ import httpx
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
+
+# A small model sometimes gets stuck repeating a few characters until the token
+# budget is gone (seen on a real case: thousands of "4" from DeepSeek-R1-8B).
+_LOOP_WINDOW = 600      # this many trailing characters …
+_LOOP_MAX_PERIOD = 60   # … that are one unit of at most this length, repeated
+
+
+class ModelLoopError(RuntimeError):
+    """The model got stuck repeating itself and was stopped."""
+
+
+def is_looping(text: str) -> bool:
+    """True when the end of the text is one short unit repeated over and over."""
+    tail = text[-_LOOP_WINDOW:]
+    if len(tail) < _LOOP_WINDOW:
+        return False
+    return any(tail[p:] == tail[:-p] for p in range(1, _LOOP_MAX_PERIOD + 1))
 
 
 class LMStudioClient:
@@ -93,6 +111,52 @@ class LMStudioClient:
         # rather than send a structure we already know this template rejects.
         return [{"role": "user", "content": system_content}] + rest
 
+    async def _post_stream(self, client: httpx.AsyncClient, payload: dict):
+        """POST with stream=true. Returns (response, result), where result has
+        the shape of a normal completion, or None if the server did not stream
+        (an error, or a server that ignores the flag) — then use response.json().
+
+        Raises ModelLoopError when the model gets stuck; leaving the block closes
+        the connection, which tells the server to stop generating."""
+        text = {"content": "", "reasoning_content": ""}
+        finish = ""
+        async with client.stream("POST", self._chat_url(),
+                                 json={**payload, "stream": True}) as resp:
+            if (resp.status_code != 200
+                    or "event-stream" not in resp.headers.get("content-type", "")):
+                await resp.aread()
+                return resp, None
+            unchecked = 0
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                except ValueError:
+                    continue
+                if chunk.get("error"):
+                    raise RuntimeError(f"LM Studio stopped with an error: {chunk['error']}")
+                for choice in (chunk.get("choices") or [])[:1]:
+                    finish = choice.get("finish_reason") or finish
+                    delta = choice.get("delta") or {}
+                    for field, piece in (
+                            ("content", delta.get("content")),
+                            ("reasoning_content",
+                             delta.get("reasoning_content") or delta.get("reasoning"))):
+                        if not piece:
+                            continue
+                        text[field] += piece
+                        unchecked += len(piece)
+                        if unchecked >= 200:
+                            unchecked = 0
+                            if is_looping(text[field]):
+                                raise ModelLoopError(
+                                    "the model got stuck repeating itself")
+        return resp, {"choices": [{"message": dict(text), "finish_reason": finish}]}
+
     async def chat(
         self,
         messages: list[dict[str, str]],
@@ -126,6 +190,7 @@ class LMStudioClient:
         # real bug: every Mixtral call was being truncated to 50% on the
         # merge-retry, regardless of whether the content actually needed it.
         current_shrink = 1.0
+        loop_retried = False
 
         # Try with progressively shorter input on 400 errors. The template
         # merge (system role rejected) gets one extra pass appended after
@@ -161,7 +226,29 @@ class LMStudioClient:
                 payload["tool_choice"] = "auto"
 
             async with httpx.AsyncClient(timeout=timeout) as client:
-                resp = await client.post(self._chat_url(), json=payload)
+                # Streaming is only a way to watch the answer while it is being
+                # written; the caller still gets the whole text.
+                stream = not tools and self._api_format == "openai"
+                try:
+                    # The per-read timeout of httpx never fires while tokens keep
+                    # coming, so the whole call gets its own limit.
+                    async with asyncio.timeout(timeout):
+                        if stream:
+                            resp, result = await self._post_stream(client, payload)
+                        else:
+                            resp = await client.post(self._chat_url(), json=payload)
+                            result = None
+                except ModelLoopError:
+                    if loop_retried:
+                        # Same as an answer cut off by the token limit, which
+                        # every caller already handles.
+                        logger.warning("The model got stuck again; no answer.")
+                        return ""
+                    loop_retried = True
+                    temperature = max(temperature + 0.3, 0.5)
+                    logger.warning("The model started repeating itself; stopped it and "
+                                   f"retrying once with temperature {temperature:.1f}")
+                    continue
 
                 if resp.status_code == 400:
                     # Read the real error instead of assuming "input too long" —
@@ -231,7 +318,8 @@ class LMStudioClient:
                     merged_for_template = True
 
                 resp.raise_for_status()
-                result = resp.json()
+                if result is None:
+                    result = resp.json()
                 message = result["choices"][0]["message"]
                 # When tools are in play, return the whole message so the
                 # caller can inspect tool_calls (native function calling).

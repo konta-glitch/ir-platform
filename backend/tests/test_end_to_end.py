@@ -85,6 +85,30 @@ def test_upload_to_report(client, tmp_path):
     assert client.delete(f"/api/incidents/{inc}").status_code == 200
 
 
+def test_incident_is_listed_while_the_model_still_works(client, tmp_path, monkeypatch):
+    import app.main as main
+    seen = []
+
+    async def llm(system, user, **_):
+        seen.append(client.get("/api/incidents").json()["incidents"][0])
+        rep = client.get(f"/api/incidents/{seen[-1]['id']}/report").json()
+        assert rep["detection_findings"] and rep["analysis_state"] == "running"
+        raise ConnectionError("LM Studio is gone")
+    monkeypatch.setattr(main.orchestrator.local, "_call_llm", llm)
+    with open(_collection(tmp_path), "rb") as fh:
+        r = client.post("/api/collector/upload", files={"file": ("case.zip", fh)},
+                        data={"allow_cloud": "false"})
+    assert seen and seen[0]["analysis_state"] == "running"
+    first = client.get("/api/incidents").json()["incidents"][0]
+    assert first["id"] == seen[0]["id"] and "raw_artifacts" not in first
+    assert first["analysis_state"] in ("failed", "complete")
+    assert (r.status_code == 500) == (first["analysis_state"] == "failed")
+    md = client.get(f"/api/incidents/{first['id']}/report/download").text
+    if first["analysis_state"] == "failed":
+        assert "**Not complete.**" in md and "LM Studio is gone" in md
+    assert client.get(f"/api/incidents/{first['id']}/chain").json()["nodes"]
+
+
 def test_image_upload_never_overwrites(client):
     from pathlib import Path
     images = Path("/app/images")

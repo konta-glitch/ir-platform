@@ -91,9 +91,12 @@ class Settings(BaseSettings):
     # it and never delete the finding.
     adversarial_review: bool = True
     review_severities: str = "critical,high"
-    review_batch_size: int = 4
+    review_batch_size: int = 2
     # Upper limit per incident; the rest is reported as "not reviewed".
     review_max_findings: int = 40
+    # The review is an extra check, so it must not hold up the report. Findings
+    # not reached within this many seconds are marked "not reviewed".
+    review_time_limit: float = 1200.0
 
     # ── Disk images ──
     # Most rows read per artifact from a disk image. Hitting a limit is always

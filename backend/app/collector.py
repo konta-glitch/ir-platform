@@ -159,7 +159,13 @@ def _evtx_record_to_dict(record) -> dict:
 
     # Copy ALL raw fields into out so Sigma rules and sysmon.py can access
     # Image, CommandLine, ParentImage, TargetFilename, GrantedAccess, etc.
+    #
+    # dissect keeps attribute values (Execution_ProcessID, Security_UserID …) in
+    # objects shared by all records of a chunk that use the same template. Kept
+    # as they are, they would all end up showing the values of the last record.
     for k, v in raw.items():
+        if type(v).__name__ == "BxmlSub":
+            v = v.get()
         if v is not None:
             out[k] = v
 
