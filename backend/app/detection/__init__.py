@@ -201,6 +201,12 @@ def build_llm_context(detection_result: dict, max_findings: int = 200) -> str:
                 ev_parts.append(f"{k}={str(ev[k])[:150]}")
         if ev_parts:
             lines.append(f"  Evidence: {' | '.join(ev_parts)}")
+        if finding["severity"] in ("critical", "high", "medium"):
+            if ev.get("event_content"):
+                text = ", ".join(f"{k}={v}" for k, v in ev["event_content"].items())
+                lines.append(f"  Logged: {text[:300]}")
+            for tool in ev.get("tools") or []:
+                lines.append(f"  Tool: {tool}")
 
     if detection_result["total_findings"] > max_findings:
         lines.append(f"\n... and {detection_result['total_findings'] - max_findings} more findings "

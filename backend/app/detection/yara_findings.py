@@ -26,6 +26,10 @@ don't legitimately appear in vendor binaries.
 
 from __future__ import annotations
 
+import re
+
+_SQUIRREL_STUB = re.compile(r"[\\/]appdata[\\/]local[\\/]([^\\/]+)[\\/]\1\.exe$", re.I)
+
 # Install paths where vendor/security software legitimately lives. A
 # string-based YARA hit here is almost always the product containing
 # detection signatures, not malware. Matched case-insensitively as a
@@ -164,6 +168,17 @@ def detect_yara_matches(engine, key: str, rows: list[dict]) -> None:
                     mitre = mitre_override
                 description = f"{family} — {description}"
 
+        # The rule for the HijackLoader stub also looks for "\\app-". The launcher
+        # of the Squirrel updater (Slack, Discord …) does the same: it starts the
+        # newest app-<version> folder next to it.
+        doubt = ""
+        if "hijackloaderstub" in rule.lower() and _SQUIRREL_STUB.search(filename):
+            severity = "high"
+            doubt = ("This is where the Squirrel updater keeps its small launcher, which "
+                     "searches for app-* folders, and the rule looks for that same text, so "
+                     "a false match is likely. Check the file's digital signature.")
+            description = f"{description}. {doubt}"
+
         # Score scales with severity — YARA content hits are high-confidence
         # by nature (a pattern matched actual file bytes), so these score
         # higher than equivalent metadata-only heuristics.
@@ -178,6 +193,8 @@ def detect_yara_matches(engine, key: str, rows: list[dict]) -> None:
             "name": filename.split("/")[-1].split("\\")[-1],
             "matched_strings": matched_strings,
         }
+        if doubt:
+            evidence["possible_false_match"] = doubt
 
         strings_note = ""
         if matched_strings:

@@ -135,6 +135,11 @@ def _strength(finding: dict) -> str:
     return text
 
 
+def _content_line(finding: dict) -> str:
+    content = finding["evidence"]["event_content"]
+    return ", ".join(f"{k}={v}" for k, v in content.items())[:220]
+
+
 class LocalAnalyzer:
     """Primary IR analysis engine running on LM Studio."""
 
@@ -300,6 +305,12 @@ class LocalAnalyzer:
             try:
                 synthesized = await self._synthesize_narrative(merged, attack_chains, context)
                 if synthesized:
+                    story, mark, verdict = synthesized.partition("THREAT ASSESSMENT:")
+                    if mark and story.strip():
+                        synthesized = story.strip(" \n*#")
+                        # The batches each judged only their own part, and
+                        # joining those judgements contradicts itself.
+                        merged["threat_assessment"] = verdict.strip(" \n*#")
                     merged["attack_narrative"] = synthesized
                     merged["synthesized"] = True
             except Exception as e:
@@ -320,6 +331,7 @@ class LocalAnalyzer:
                 f"[{f['id']}] {f['severity'].upper()} {f['title']} "
                 f"(MITRE {f.get('mitre', 'N/A')}) — {f['description'][:150]} "
                 f"[evidence: {locator}] {_strength(f)}"
+                + (f"\n    logged: {_content_line(f)}" if ev.get("event_content") else "")
             )
         findings_text = "\n".join(finding_lines)
         chains_text = "\n".join(f"- {c}" for c in attack_chains) or "None detected"
@@ -462,7 +474,10 @@ isolated low-confidence hits, and calibrate your confidence to the actual eviden
             "- Do NOT introduce findings or facts not present in the inputs.\n"
             "- Keep the certainty of the inputs: do not turn 'likely' or 'suspected' "
             "into fact.\n"
-            "- Output ONLY the narrative prose. No JSON, no headings, no preamble."
+            "- After the narrative write a line containing only THREAT ASSESSMENT: and then "
+            "one short paragraph: how serious this is, what is still unproven, and what "
+            "would settle it. One consistent judgement for the whole incident.\n"
+            "- Output ONLY that text. No JSON, no other headings, no preamble."
         )
         if get_settings().narrative_disable_thinking:
             system += "\n/no_think"
@@ -871,7 +886,9 @@ Try to answer these specific questions:
             for answer in data.get("answers", []):
                 idx = answer.get("question_index", -1)
                 if 0 <= idx < len(gaps):
-                    if answer.get("still_needs_cloud", True):
+                    text = str(answer.get("answer") or "").strip()
+                    if (answer.get("still_needs_cloud", True)
+                            or text.strip(" .").upper() in ("", "UNKNOWN", "N/A", "NONE")):
                         remaining.append(gaps[idx])
                     else:
                         # Local model answered it — store the answer

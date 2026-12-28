@@ -177,7 +177,8 @@ def generate_report(incident: Incident) -> dict:
         "ungrounded_llm_output": incident.raw_artifacts.get("ungrounded_llm_output", []),
         "cloud_blocked": e.blocked_reason if e else "",
         "cloud_used": bool((e and (e.sent_to_cloud or e.cloud_responded))
-                           or (a and ("cloud" in a.analyzed_by or a.cloud_enrichments))),
+                           or (a and ("cloud" in a.analyzed_by
+                                     or any(x.startswith("[Cloud]") for x in a.cloud_enrichments)))),
         "analysis_state": incident.raw_artifacts.get("analysis_state", "complete"),
         "analysis_state_note": _state_note(incident.raw_artifacts),
         "mitre_coverage": mitre_coverage,
@@ -481,7 +482,10 @@ def generate_markdown(incident: Incident) -> str:
     # Cloud Enrichments
     if r["cloud_enrichments"]:
         lines.append("---")
-        lines.append("## Cloud Enrichments")
+        lines.append("## Answers to Knowledge Gaps")
+        lines.append("")
+        lines.append("*Written by a language model without sources ([Local] = on this machine, "
+                     "[Cloud] = Claude). Verify before relying on them.*")
         lines.append("")
         for enrichment in r["cloud_enrichments"]:
             lines.append(f"- {enrichment}")
@@ -548,7 +552,8 @@ def generate_markdown(incident: Incident) -> str:
                 for lbl, val in raw:
                     lines.append(f"- **{lbl}** (raw):")
                     lines.append("  ```")
-                    lines.append("  " + val[:500].replace("\n", "\n  "))
+                    text = val[:2500].replace("```", "'''")
+                    lines.append("  " + text.replace("\n", "\n  "))
                     lines.append("  ```")
                 lines.append("")
 
@@ -726,14 +731,15 @@ def _bottom_line(severity, crit: int, high: int, detection_summary: dict,
                    f"consider isolating the host in the meantime.")
     elif crit > 0:
         verdict = (f"This host shows {crit} critical and {high} high-severity indicators "
-                   f"of active compromise. Immediate containment is recommended.")
+                   f"of compromise. Containment is recommended.")
         if findings is not None:
-            verdict += f" {proven('critical')} of the critical ones are confirmed or likely."
+            verdict += (f" Critical findings backed by confirmed or likely evidence: "
+                        f"{proven('critical')} of {crit}.")
     elif high >= 3:
         verdict = (f"This host shows {high} high-severity indicators consistent with "
                    f"malicious activity. Prompt investigation is advised.")
         if findings is not None:
-            verdict += f" {proven('high')} of them are confirmed or likely."
+            verdict += f" Backed by confirmed or likely evidence: {proven('high')} of {high}."
     elif high > 0:
         verdict = (f"This host shows {high} high-severity finding(s) that warrant review, "
                    f"though they may be benign administrative activity.")
@@ -747,6 +753,6 @@ def _bottom_line(severity, crit: int, high: int, detection_summary: dict,
                    "proof of absence.")
 
     if chains:
-        verdict += f" Detected attack patterns: {'; '.join(chains[:2])}."
+        verdict += f" Patterns: {'; '.join(c.rstrip('.') for c in chains[:2])}."
 
     return verdict

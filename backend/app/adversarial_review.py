@@ -67,12 +67,18 @@ Reply with ONLY a JSON object:
 /no_think"""
 
 
-def _evidence_text(finding: dict, structured_data: dict) -> str:
+def _evidence_text(finding: dict, structured_data: dict, by_id: dict | None = None) -> str:
     ev = finding.get("evidence") or {}
     rows = structured_data.get(finding.get("artifact", ""))
     idx = ev.get("row_index")
-    parts = [json.dumps(ev, ensure_ascii=False, default=str)[:1500]]
-    if isinstance(rows, list) and isinstance(idx, int) and 0 <= idx < len(rows):
+    parts = [json.dumps(ev, ensure_ascii=False, default=str)[:3000]]
+    # A summary finding is only as good as the findings it adds up.
+    for fid in ev.get("finding_ids") or []:
+        part = (by_id or {}).get(fid)
+        if part:
+            parts.append(f"{fid}: {part.get('title')} — "
+                         + json.dumps(part.get("evidence"), ensure_ascii=False, default=str)[:700])
+    if "event_content" not in ev and isinstance(rows, list) and isinstance(idx, int) and 0 <= idx < len(rows):
         parts.append("source row: " + json.dumps(rows[idx], ensure_ascii=False, default=str)[:1500])
     for place in (finding.get("evidence_tier") or {}).get("corroborated_by", [])[:3]:
         other = structured_data.get(place["artifact"])
@@ -194,9 +200,11 @@ async def review_findings(
     done = 0
     deadline = time.monotonic() + time_limit
 
-    async def run(batch: list[dict]) -> None:
+    everything = {f["id"]: f for f in findings}
+
+    async def run(batch: list[dict], second_try: bool = False) -> None:
         nonlocal done
-        texts = {f["id"]: _evidence_text(f, structured_data) for f in batch}
+        texts = {f["id"]: _evidence_text(f, structured_data, everything) for f in batch}
         prompt = "\n\n".join(_describe(f, texts[f["id"]]) for f in batch)
         problem = ""
         by_id: dict = {}
@@ -222,6 +230,13 @@ async def review_findings(
             else:
                 f["review"] = {"status": "not_reviewed",
                                "reason": problem or "the model skipped this finding"}
+        # Small models forget one of two. Ask again for that one alone.
+        left_out = [f for f in batch if f["id"] not in by_id]
+        if left_out and len(batch) > 1 and not second_try:
+            for f in left_out:
+                await run([f], second_try=True)
+        if second_try:
+            return
         done += len(batch)
         if progress:
             progress(f"Adversarial review: {done}/{len(chosen)} findings")

@@ -232,7 +232,7 @@ def test_timeline_uses_only_times_from_the_evidence():
 
 def test_llm_ioc_is_not_surer_than_its_evidence():
     findings = [{"id": "F1", "tier": "SUSPECTED", "title": "RMM", "evidence": {"path": r"C:\x\elev_win.exe"}},
-                {"id": "F2", "tier": "LIKELY", "title": "YARA", "evidence": {"path": "C:/a/slack.exe"}}]
+                {"id": "F2", "tier": "LIKELY", "severity": "critical", "title": "YARA", "evidence": {"path": "C:/a/slack.exe"}}]
     ioc = lambda v, c: IOC(type="filename", value=v, confidence=c, malicious=True)
     a = AnalysisResult(summary="", severity="high",
                        iocs=[ioc("elev_win.exe", .6), ioc("slack.exe", .9), ioc("Slack.exe", .5)])
@@ -241,17 +241,121 @@ def test_llm_ioc_is_not_surer_than_its_evidence():
         ("elev_win.exe", .4, False), ("slack.exe", .75, True)]
 
 
-def test_several_remote_access_tools_are_one_finding():
-    paths = [r"C:\ProgramData\JWrapper-Remote Access\elev_win.exe",
-             r"C:\Program Files (x86)\ScreenConnect Client (1)\ScreenConnect.ClientService.exe",
-             r"C:\Program Files (x86)\AnyDesk\AnyDesk.exe"]
-    run = lambda ps: [f for f in DetectionEngine().analyze(
-        {"processes": [{"name": p.rsplit("\\", 1)[-1], "path": p, "cmdline": p, "pid": i + 10}
-                       for i, p in enumerate(ps)]})["findings"] if "Several remote" in f["title"]]
-    hit, = run(paths)
-    assert hit["evidence"]["tools"] == ["AnyDesk", "ScreenConnect", "SimpleHelp"]
-    assert "CVE-2024-57727" in hit["description"] and hit["severity"] == "high"
-    assert run(paths[:1]) == []
+def test_remote_access_tools_are_collected_with_what_identifies_them():
+    from app.confidence_tiers import assign_tiers
+    from app.detection.remote_access import remote_access_finding
+    sc = r"C:\Program Files (x86)\ScreenConnect Client (0123456789abcdef)\ScreenConnect.ClientService.exe"
+    data = {
+        "PrefetchBinaries_Executables": [
+            {"AnyName": r"\DEVICE\HARDDISKVOLUME3\WINDOWS\TEMP\RMM\acme%2cllc_rmm_v2.4.0.68_oid1-2_fid3.exe"},
+            {"AnyName": r"\DEVICE\HARDDISKVOLUME3\PROGRAMDATA\JWRAPPER-REMOTE ACCESS\elev_win.exe"}],
+        "PsList_From_Pslist": [{"CommandLine": f'"{sc}" "?e=Access&y=Guest&h=relay.example&p=8041&s=1"'}],
+        "evtx_System": [_event(7045, "Service Control Manager", "System", ServiceName="ScreenConnect",
+                               ImagePath=sc)],
+        "Uploads": [{"path": r"C:\x\teamviewer.exe"}],      # a file listing is not a program
+    }
+    f = remote_access_finding(data)
+    assert f["title"].endswith("MSP360 RMM, ScreenConnect, SimpleHelp") and f["severity"] == "high"
+    screen = next(t for t in f["evidence"]["tools"] if t.startswith("ScreenConnect"))
+    assert "relay.example:8041" in screen and "client id 0123456789abcdef" in screen
+    assert "installed 2026-04-13 12:50:36" in screen
+    assert "acme,llc_rmm" in str(f["evidence"]["tools"]) and "CVE-2024-57727" in f["description"]
+    f["id"] = "F1"
+    assign_tiers([f], data)
+    assert f["tier"] == "CONFIRMED"
+    assert remote_access_finding({"PsList_From_Pslist": data["PsList_From_Pslist"]}) is None
+
+
+# ── Defects seen in the second real run ──────────────────────────────────
+
+def test_local_answers_are_not_reported_as_sent_to_the_cloud():
+    from app.report_generator import generate_markdown
+    make = lambda line, by: generate_markdown(Incident(id="i", title="t", analysis=AnalysisResult(
+        summary="", severity="high", analyzed_by=by, cloud_enrichments=[line])))
+    assert "No data was sent to the cloud" in make("[Local] q: a", "local")
+    assert "sent to the cloud, and nothing" in make("[Cloud] q: a", "local+cloud")
+
+
+def test_event_findings_show_what_was_logged():
+    from app.event_content import attach_event_content
+    from app.report_generator import generate_markdown
+    row = lambda text, t: {"Provider_Name": "PS", "Provider_Guid": "{x}", "Keywords": "0x0",
+                           **_event(4104, "PowerShell", "PS"), "timestamp": t, "ScriptBlockText": text}
+    rows = [row("iwr http://a/x.msi", "2026-04-27 21:50:48"), row("iwr http://a/x.msi", "2026-04-27 21:50:49"),
+            row("whoami ``` x", "2026-04-27 21:51:00")]
+    f = {"id": "S0001", "severity": "high", "title": "Sigma", "category": "sigma_detection", "mitre": "",
+         "description": "d", "artifact": "evtx_PS", "occurrences": 3,
+         "occurrence_locators": ["evtx_PS (row 1)", "evtx_PS (row 2)"],
+         "evidence": {"row_index": 0, "matched_data": str(rows[0])[:300]}}
+    attach_event_content([f], {"evtx_PS": rows})
+    assert f["evidence"]["event_content"] == {"ScriptBlockText": "iwr http://a/x.msi"}
+    assert "matched_data" not in f["evidence"] and len(f["evidence"]["examples"]) == 2
+    md = generate_markdown(Incident(id="i", title="t", raw_artifacts={"detection_findings": [f]}))
+    assert "iwr http://a/x.msi" in md and "whoami ''' x" in md
+
+
+@pytest.mark.asyncio
+async def test_review_asks_again_for_a_forgotten_finding():
+    findings = [{"id": i, "severity": "high", "title": "t", "tier": "LIKELY", "artifact": "x",
+                 "evidence": {"finding_ids": ["F0009"]} if i == "F0002" else {}} for i in ("F0001", "F0002")]
+    findings.append({"id": "F0009", "severity": "low", "title": "The part", "evidence": {"path": "p.exe"}})
+    asked = []
+
+    async def ask(system, user):
+        asked.append(user)
+        fid = "F0001" if len(asked) == 1 else "F0002"
+        return json.dumps({"reviews": [{"finding_id": fid, "verdict": "SUPPORTED"}]})
+
+    out = await review_findings(findings, {}, ask, json.loads, batch_size=2)
+    assert out["reviewed"] == 2 and len(asked) == 2
+    assert "FINDING F0001" not in asked[1] and "The part" in asked[1] and "p.exe" in asked[1]
+
+
+def test_squirrel_launcher_is_not_called_critical():
+    from app.confidence_tiers import assign_tiers
+    row = lambda p: {"rule": "CAPE_Hijackloaderstub", "filename": p, "severity": "medium"}
+    run = lambda p: DetectionEngine().analyze({"yara_matches": [row(p)]})["findings"][0]
+    f = run("uploads/auto/C:/Users/x/AppData/Local/slack/slack.exe")
+    assert f["severity"] == "high" and "signature" in f["evidence"]["possible_false_match"]
+    assign_tiers([f], {"yara_matches": [row("x")]})
+    assert f["tier"] == "SUSPECTED" and f["evidence_tier"]["lowered_because"]
+    for other in ("uploads/auto/C:/Users/x/AppData/Local/slack/other.exe", "uploads/auto/C:/ProgramData/slack.exe"):
+        assert run(other)["severity"] == "critical"
+
+
+def test_rule_for_an_rmm_product_does_not_prove_malware():
+    from app.confidence_tiers import assign_tiers
+    from app.evidence_format import why_it_matters
+    f = {"id": "F1", "category": "malware_signature", "mitre": "T1219", "artifact": "yara_matches",
+         "evidence": {"row_index": 0}, "title": "x"}
+    assign_tiers([f], {"yara_matches": [{"rule": "x"}]})
+    assert f["evidence_tier"]["claim"] == "the file existed"
+    assert "known-bad" not in why_it_matters(f)
+
+
+def test_model_names_and_confidence_for_techniques_are_corrected():
+    from app.models import MITRETechnique
+    a = AnalysisResult(summary="", severity="high", mitre_techniques=[MITRETechnique(
+        technique_id="T1059", technique_name="Living off the Land", tactic="persistence",
+        confidence=.9, evidence="F0001: x")])
+    ground_analysis(a, "", [{"id": "F0001", "tier": "SUSPECTED", "severity": "high", "evidence": {}}])
+    t = a.mitre_techniques[0]
+    assert (t.technique_name, t.tactic, t.confidence) == ("Command and Scripting Interpreter", "Execution", .4)
+
+
+@pytest.mark.asyncio
+async def test_unknown_is_not_an_answer():
+    from app.models import EscalationItem
+    analyzer = LocalAnalyzer.__new__(LocalAnalyzer)
+
+    async def llm(*a, **k):
+        return json.dumps({"answers": [
+            {"question_index": 0, "answer": "UNKNOWN", "still_needs_cloud": False},
+            {"question_index": 1, "answer": "Yes.", "still_needs_cloud": False}]})
+    analyzer._call_llm = llm
+    gaps = [EscalationItem(question=q, category="c") for q in "ab"]
+    assert [g.question for g in await analyzer.try_answer_gaps(gaps, "")] == ["a"]
+    assert not gaps[0].resolved_locally
 
 
 # ── Incident list and early save ─────────────────────────────────────────

@@ -162,13 +162,18 @@ def aggregate_process_risk(engine) -> None:
             label = f"PID {pid_keys[0]}"
             entity_kind, entity_value = "pid", pid_keys[0]
 
+        # A remote-access tool that is running AND matches a rule for that same
+        # tool is one fact seen twice, not two reasons for suspicion.
+        only_rmm = all(f.get("mitre") == "T1219" or "RMM tool" in f.get("title", "")
+                       for f in group_findings)
         engine._add_finding(
             "correlated_risk",
             # Summary severity tracks the strongest individual signal, but
             # is never lower than 'high' — multi-signal corroboration on
             # one entity is inherently a stronger story than any single
             # finding suggests in isolation.
-            max_severity if max_severity in ("critical", "high") else "high",
+            "medium" if only_rmm
+            else max_severity if max_severity in ("critical", "high") else "high",
             f"Cumulative risk: {label} corroborated by {len(categories)} finding categories",
             f"{label} is implicated in {len(group_findings)} separate findings spanning "
             f"{len(categories)} distinct categories ({category_breakdown}), with a combined "

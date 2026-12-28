@@ -164,7 +164,7 @@ _ACTS = {
     "persistence": "persistence", "network_anomaly": "network", "network": "network",
     "execution": "execution", "execution_evidence": "execution",
     "process_anomaly": "execution", "process_name": "execution",
-    "program_presence": "presence", "suspicious_file": "presence",
+    "program_presence": "presence", "remote_access": "presence", "suspicious_file": "presence",
     "device_install": "device",
     "sigma_detection": "pattern", "temporal_correlation": "pattern",
     "frequency_outlier": "pattern", "correlated_risk": "pattern",
@@ -175,6 +175,8 @@ _ACTS = {
 def act_of(finding: dict, own_class: str) -> str:
     if own_class == "log_cleared":
         return "log_cleared"
+    if finding.get("mitre") == "T1219" and finding.get("category") == "malware_signature":
+        return "presence"  # the rule recognises a legitimate product, not malware
     act = _ACTS.get((finding.get("category") or "").lower())
     if own_class == "antivirus" and act != "pattern":
         return "malicious_content"
@@ -274,12 +276,26 @@ def assign_tiers(findings: list[dict], structured_data: dict) -> Counter:
                     others.setdefault(cls, place)
         corroboration = [p for c, p in sorted(others.items()) if c not in classes]
         classes |= set(others)
+        # Findings built from several artifacts name the rows they rest on.
+        for place in (f.get("evidence") or {}).get("places") or []:
+            rows = structured_data.get(place.get("artifact", ""))
+            i = place.get("row_index")
+            row = rows[i] if isinstance(rows, list) and isinstance(i, int) and i < len(rows) else {}
+            cls = evidence_class(place.get("artifact", ""), row)
+            if cls:
+                classes.add(cls)
+                corroboration.append({"class": cls, **place})
         tier = _tier_for(act, classes)
+        doubt = (f.get("evidence") or {}).get("possible_false_match")
+        if doubt and tier in ("CONFIRMED", "LIKELY"):
+            tier = "SUSPECTED"
         f["tier"] = tier
         f["evidence_tier"] = {
             "tier": tier, "act": act, "claim": _ACT_LABEL[act],
             "classes": sorted(classes), "corroborated_by": corroboration[:6],
         }
+        if doubt:
+            f["evidence_tier"]["lowered_because"] = doubt
         note = note_for(own, act)
         if note:
             present = " ".join(classes).replace("_", " ").lower()

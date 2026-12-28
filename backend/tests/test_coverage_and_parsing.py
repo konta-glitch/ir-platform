@@ -100,7 +100,7 @@ def test_unproven_criticals_are_not_called_active_compromise():
     f = {"severity": "critical", "tier": "SUSPECTED"}
     assert "none of the critical ones is proven" in _bottom_line("critical", 1, 0, {}, [f])
     f["tier"] = "LIKELY"
-    assert "active compromise" in _bottom_line("critical", 1, 0, {}, [f])
+    assert "indicators of compromise" in _bottom_line("critical", 1, 0, {}, [f])
 
 
 def test_image_limits_are_reported():

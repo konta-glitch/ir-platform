@@ -22,6 +22,8 @@ _CATEGORY_WHY = {
     "malware_signature": "A known-bad byte pattern was found inside the file "
         "itself — independent of where it sits or how it was launched. This is "
         "high-confidence: the file's content matched a malware rule.",
+    "remote_access": "Remote-access tools give full control of the host to whoever "
+        "runs the server behind them. Each one has to be explained by someone.",
     "malware": "Content or behaviour matched a known malware indicator. Treat "
         "the file as suspect until a hash or sandbox check clears it.",
     "hash_reputation": "The file's hash matched a reputation list. The verdict "
@@ -81,6 +83,8 @@ _DEFAULT_WHY = ("Flagged by the detection engine. Review the evidence below to "
 def why_it_matters(finding: dict) -> str:
     """One-sentence 'so what' for a finding, from its category."""
     cat = (finding.get("category") or "").lower()
+    if finding.get("mitre") == "T1219":
+        return _CATEGORY_WHY["remote_access"]
     for key, text in _CATEGORY_WHY.items():
         if key in cat:
             return text
@@ -111,15 +115,16 @@ _FIELD_LABELS = [
     ("last_modified", "Last modified"),
     ("last_accessed", "Last accessed"),
     ("timestamp", "Timestamp"),
+    ("possible_false_match", "Possible false match"),
     ("row_index", "Row"),
 ]
 
 # Keys we never surface as fields (internal / shown elsewhere / too noisy).
-_SKIP = {"locator", "significance"}
+_SKIP = {"locator", "significance", "places"}
 
 # Keys whose values are long/binary and should be marked is_raw=True so the UI
 # can put them behind a "show raw" toggle and the Markdown can fence them.
-_RAW_KEYS = {"matched_strings", "raw", "raw_row", "hexdump"}
+_RAW_KEYS = ("event_content", "examples", "tools", "matched_strings", "raw", "raw_row", "hexdump")
 
 
 def evidence_fields(finding: dict) -> list[tuple[str, str, bool]]:
@@ -154,17 +159,17 @@ def evidence_fields(finding: dict) -> list[tuple[str, str, bool]]:
     for key, val in ev.items():
         if key in seen or key in _SKIP or val in (None, "", []):
             continue
-        is_raw = len(str(val)) > 160
-        out.append((_pretty_key(key), _stringify(val), is_raw))
+        text = _stringify(val)
+        out.append((_pretty_key(key), text, len(text) > 160 or "\n" in text))
 
     return out
 
 
 def _stringify(val) -> str:
     if isinstance(val, (list, tuple)):
-        return ", ".join(str(v) for v in val)
+        return ("\n" if any(len(str(v)) > 60 for v in val) else ", ").join(str(v) for v in val)
     if isinstance(val, dict):
-        return ", ".join(f"{k}={v}" for k, v in val.items())
+        return "\n".join(f"{k}: {v}" for k, v in val.items())
     return str(val)
 
 

@@ -22,17 +22,17 @@ def correlate_behavior(engine) -> dict:
     cats_present = set(categories.keys())
 
     if "execution" in cats_present and "persistence" in cats_present:
-        chains.append("Execution + Persistence — attacker established a foothold and ensured survival")
+        chains.append("Execution and persistence findings together — check whether they belong to the same program")
     if "credential_access" in cats_present and "privilege_escalation" in cats_present:
-        chains.append("Credential Access + Privilege Escalation — account compromise and elevation")
+        chains.append("Credential access and privilege escalation findings together — possible account compromise")
     if "credential_access" in cats_present and "lateral_movement" in cats_present:
-        chains.append("Credential Access + Lateral Movement — attacker harvesting creds to spread")
+        chains.append("Credential access and lateral movement findings together — possible spread with stolen credentials")
     if "defense_evasion" in cats_present:
-        chains.append("Defense Evasion detected — attacker actively covering tracks")
+        chains.append("Defense-evasion findings (log or security-setting changes) — check who made the changes")
     if "network_anomaly" in cats_present and "execution" in cats_present:
         chains.append("Execution + Network anomaly — possible C2 communication channel")
     if "lateral_movement" in cats_present:
-        chains.append("Lateral Movement detected — attacker moving between hosts")
+        chains.append("Lateral movement findings — possible movement between hosts")
     if "exfiltration" in cats_present:
         chains.append("Data staging/exfiltration indicators — potential data theft")
 
@@ -42,8 +42,8 @@ def correlate_behavior(engine) -> dict:
     # rather than relying on the analyst to notice it in the findings list.
     risk_summaries = [f for f in engine.findings if f["category"] == "correlated_risk"]
     if risk_summaries:
-        chains.insert(0, f"{len(risk_summaries)} process(es)/entit(ies) show multi-category "
-                     f"corroborated risk — see 'Cumulative risk' findings for details.")
+        chains.insert(0, f"{len(risk_summaries)} process(es) with findings of more than one kind — "
+                     f"see the 'Cumulative risk' findings")
 
     kill_chain_stages = {"execution", "persistence", "privilege_escalation",
                          "defense_evasion", "credential_access", "lateral_movement"}

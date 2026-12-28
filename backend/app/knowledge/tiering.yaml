@@ -49,7 +49,7 @@ events:
   any:
     process_event: [4688]
     logon_event: [4624, 4625, 4648, 4672, 4776, 4778, 4779, 1149]
-    persistence_event: [4697, 4698, 7045, 106, 140, 141]
+    persistence_event: [4697, 4698, 4702, 7045, 106, 140, 141]
     log_cleared: [1102, 104]
     antivirus: [1006, 1015, 1116, 1117]
 

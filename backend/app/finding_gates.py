@@ -23,7 +23,8 @@ import logging
 import re
 from typing import Any, Iterable
 
-from app.confidence_tiers import TIER_CONFIDENCE
+from app.attack_names import TECHNIQUE_NAMES
+from app.confidence_tiers import TIERS, TIER_CONFIDENCE
 from app.models import TimelineEntry
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,7 @@ _EVIDENCE_TOOLS = {"search", "get_rows", "get_findings", "inspect_finding",
 _CONFIDENCE_CAP = {"CONFIRMED": 0.95, "LIKELY": 0.8, "SUSPECTED": 0.5, "UNCONFIRMED": 0.2}
 _INCOMPLETE_DATA_CAP = 0.6
 _UNSUPPORTED_CAP = 0.2
+MAX_KEY_FINDINGS = 12
 
 
 def _text(value: Any) -> str:
@@ -195,6 +197,10 @@ def gate_narrative(narrative: dict, findings: list[dict]) -> dict:
     out = dict(narrative)
     invented = set(unknown_ids(_text([narrative.get("attack_narrative"),
                                       narrative.get("threat_assessment")]), known))
+    rank = {f.get("id"): i for i, f in enumerate(sorted(findings, key=lambda f: (
+        ("critical", "high", "medium", "low", "info").index(f.get("severity"))
+        if f.get("severity") in ("critical", "high", "medium", "low", "info") else 9,
+        TIERS.index(f["tier"]) if f.get("tier") in TIERS else 9)))}
     for field in ("key_findings", "likely_false_positives"):
         kept = []
         for item in narrative.get(field) or []:
@@ -203,6 +209,9 @@ def gate_narrative(narrative: dict, findings: list[dict]) -> dict:
                 kept.append({**item, "finding_id": fid})
             else:
                 invented.add(fid or "?")
+        if field == "key_findings":
+            # A list of everything is not a list of what matters.
+            kept = sorted(kept, key=lambda k: rank[k["finding_id"]])[:MAX_KEY_FINDINGS]
         out[field] = kept
     for field in ("attack_narrative", "threat_assessment"):
         if narrative.get(field):
@@ -218,10 +227,11 @@ def gate_narrative(narrative: dict, findings: list[dict]) -> dict:
 _TECHNIQUE_RE = re.compile(r"^T\d{4}(?:\.\d{3})?$")
 
 
-def _best_tier(value: str, findings: list[dict]) -> str | None:
-    """The strongest tier among findings whose evidence contains this value."""
+def _best_tier(value: str, findings: list[dict], serious: bool = False) -> str | None:
+    """The strongest tier among (serious) findings whose evidence has this value."""
     from app.confidence_tiers import TIERS
     found = [f["tier"] for f in findings if f.get("tier") in TIERS
+             and (not serious or f.get("severity") in ("critical", "high"))
              and value in _text([f.get("title"), f.get("evidence")]).lower().replace("\\\\", "\\")]
     return min(found, key=TIERS.index) if found else None
 
@@ -229,6 +239,7 @@ def _best_tier(value: str, findings: list[dict]) -> str | None:
 def ground_analysis(analysis, evidence_text: str, findings: list[dict] = ()) -> list[str]:
     """Every IOC must literally appear in what the model was shown. One that
     does not is kept, but as unverified: not malicious, low confidence."""
+    from app.report_generator import _tactic_for_technique
     haystack = evidence_text.lower().replace("\\\\", "\\")
     notes = []
     for ioc in analysis.iocs:
@@ -241,9 +252,10 @@ def ground_analysis(analysis, evidence_text: str, findings: list[dict] = ()) -> 
             cap = TIER_CONFIDENCE.get(tier)
             if cap is not None:
                 ioc.confidence = min(ioc.confidence, cap)
-                if ioc.malicious and tier not in ("CONFIRMED", "LIKELY"):
+                if ioc.malicious and _best_tier(value, findings, serious=True) not in (
+                        "CONFIRMED", "LIKELY"):
                     ioc.malicious = False
-                    ioc.confidence_reason = (f"Evidence is only {tier}, so not called malicious. "
+                    ioc.confidence_reason = ("No serious finding proves this, so not called malicious. "
                                              + (ioc.confidence_reason or "")).strip()
             continue
         ioc.malicious = False
@@ -260,7 +272,16 @@ def ground_analysis(analysis, evidence_text: str, findings: list[dict] = ()) -> 
     analysis.iocs = list(unique.values())
     kept = []
     for tech in analysis.mitre_techniques:
-        if _TECHNIQUE_RE.match((tech.technique_id or "").strip().upper()):
+        tid = (tech.technique_id or "").strip().upper()
+        if _TECHNIQUE_RE.match(tid):
+            tech.technique_id = tid
+            tech.technique_name = TECHNIQUE_NAMES.get(tid, tech.technique_name)
+            tactic = _tactic_for_technique(tid)
+            tech.tactic = tactic if tactic != "Other" else tech.tactic
+            tiers = [f["tier"] for f in findings
+                     if f.get("id") in _ID_RE.findall(tech.evidence or "") and f.get("tier") in TIER_CONFIDENCE]
+            if tiers:
+                tech.confidence = min(tech.confidence, max(TIER_CONFIDENCE[t] for t in tiers))
             kept.append(tech)
         else:
             notes.append(f"Invalid ATT&CK id dropped: {tech.technique_id}")

@@ -379,7 +379,7 @@ function AnalysisView({ result, onOpen }) {
       {/* Cloud enrichments */}
       {a.cloud_enrichments?.length > 0 && (
         <Card style={{ borderLeft: `3px solid ${C.blue}` }}>
-          <h3 style={{ margin: "0 0 10px", fontSize: 14, fontWeight: 500 }}>Cloud enrichments</h3>
+          <h3 style={{ margin: "0 0 10px", fontSize: 14, fontWeight: 500 }}>Answers to knowledge gaps (unverified)</h3>
           {a.cloud_enrichments.map((e, i) => (
             <div key={i} style={{
               padding: "8px 12px", borderRadius: 6, background: C.surface2,
@@ -1251,7 +1251,9 @@ function ReportView({ incidentId, onBack }) {
                       </span>
                     </div>
                     {(() => {
-                      const skip = ["row_index", "locator", "source_file"];
+                      const skip = ["row_index", "locator", "source_file", "places"];
+                      const show = v => Array.isArray(v) ? v.map(x => typeof x === "object" ? JSON.stringify(x) : String(x)).join("\n")
+                        : typeof v === "object" ? Object.entries(v).map(([a, b]) => `${a}: ${b}`).join("\n") : String(v);
                       const entries = Object.entries(f.evidence || {}).filter(([k, v]) => !skip.includes(k) && v);
                       if (!entries.length && !f.evidence?.source_file) return null;
                       return (
@@ -1267,7 +1269,7 @@ function ReportView({ incidentId, onBack }) {
                             <div key={k} style={{ marginBottom: 2 }}>
                               <span style={{ color: C.accent }}>{k}</span>
                               <span style={{ color: C.dim }}>: </span>
-                              <span style={{ color: C.text }}>{String(v).slice(0, 200)}</span>
+                              <span style={{ color: C.text, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{show(v).includes("\n") ? "\n" : ""}{show(v).slice(0, 2500)}</span>
                             </div>
                           ))}
                         </div>
@@ -1507,7 +1509,7 @@ function ReportView({ incidentId, onBack }) {
       {/* Cloud Enrichments */}
       {report.cloud_enrichments?.length > 0 && (
         <Card style={{ borderLeft: `3px solid ${C.blue}` }}>
-          <h3 style={{ margin: "0 0 10px", fontSize: 15, fontWeight: 500 }}>Cloud enrichments</h3>
+          <h3 style={{ margin: "0 0 10px", fontSize: 15, fontWeight: 500 }}>Answers to knowledge gaps (unverified)</h3>
           {report.cloud_enrichments.map((e, i) => (
             <div key={i} style={{ padding: "6px 10px", marginBottom: 4, borderRadius: 4, background: C.surface2, fontSize: 12, color: C.muted, fontFamily: "monospace", whiteSpace: "pre-wrap" }}>{e}</div>
           ))}

@@ -59,6 +59,7 @@ LEGITIMATE_APPDATA_APPS = [
     r"\\local\\slack\\",
     r"\\roaming\\telegram desktop\\",
     r"\\roaming\\viberpc\\",
+    r"\\local\\viber\\",
     r"\\local\\discord\\",
     r"\\local\\teams\\",
     r"\\roaming\\zoom\\",
@@ -70,6 +71,7 @@ LEGITIMATE_APPDATA_APPS = [
     r"\\local\\microsoft\\edge\\",
     r"\\local\\microsoft\\edgewebview\\",
     r"\\local\\temp\\.*windowsdesktop-runtime",
+    r"\\windows\\temp\\\{[0-9a-f-]+\}\\\.be\\windowsdesktop-runtime",
     r"\\local\\temp\\.*\.be\\",           # .NET runtime bootstrapper
     r"\\local\\temp\\.*\.cr\\",           # installer temp
     # Browsers

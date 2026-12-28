@@ -162,7 +162,9 @@ class IncidentService:
     def merge_detection_findings(analysis: AnalysisResult,
                                   detection_result: dict) -> AnalysisResult:
         """Merge high-confidence engine findings into the LLM analysis."""
+        from app.attack_names import TECHNIQUE_NAMES
         from app.confidence_tiers import TIER_CONFIDENCE
+        from app.report_generator import _tactic_for_technique
         existing_values = {ioc.value for ioc in analysis.iocs}
         mitre_seen = {t.technique_id for t in analysis.mitre_techniques}
 
@@ -188,8 +190,8 @@ class IncidentService:
                 if finding["mitre"] and finding["mitre"] not in mitre_seen:
                     analysis.mitre_techniques.append(MITRETechnique(
                         technique_id=finding["mitre"],
-                        technique_name=finding["title"],
-                        tactic=finding["category"],
+                        technique_name=TECHNIQUE_NAMES.get(finding["mitre"], finding["title"]),
+                        tactic=_tactic_for_technique(finding["mitre"]),
                         confidence=TIER_CONFIDENCE.get(finding.get("tier"), 0.4),
                         evidence=f"[{finding['id']}] {finding['description'][:200]}",
                     ))

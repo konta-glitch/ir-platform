@@ -22,6 +22,7 @@ lines embedded directly in analyze_structured.  Now they're one line each.
 from __future__ import annotations
 import asyncio
 import logging
+import re
 import uuid
 from datetime import datetime
 
@@ -38,6 +39,8 @@ from app.models import (
 from app.adversarial_review import review_findings
 from app.anonymizer import AnonymizationIncomplete, Anonymizer
 from app.confidence_tiers import assign_tiers, recount
+from app.detection.remote_access import remote_access_finding
+from app.event_content import attach_event_content
 from app.finding_gates import gate_narrative, ground_analysis, timeline_from_findings
 from app.local_analyzer import LocalAnalyzer
 from app.cloud_escalator import CloudEscalator
@@ -210,6 +213,15 @@ class Orchestrator:
 
         settings = get_settings()
         with tracer.stage("evidence_tiers"):
+            overlap = await asyncio.to_thread(remote_access_finding, structured_data)
+            if overlap:
+                numbers = [int(f["id"][1:]) for f in detection_result["findings"]
+                           if re.fullmatch(r"F\d+", str(f.get("id")))]
+                overlap["id"] = f"F{max(numbers, default=0) + 1:04d}"
+                detection_result["findings"].append(overlap)
+                self.pipeline._recount(detection_result)
+            await asyncio.to_thread(
+                attach_event_content, detection_result["findings"], structured_data)
             await asyncio.to_thread(
                 assign_tiers, detection_result["findings"], structured_data)
 

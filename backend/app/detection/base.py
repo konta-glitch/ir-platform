@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 # It's stamped into every analysis so a report makes clear which engine
 # produced it — and stale incidents (analyzed by an older build, then
 # re-viewed) are obvious instead of looking like a current result.
-ENGINE_VERSION = "2026.12.28.2-evidence-gates"
+ENGINE_VERSION = "2026.12.28.3-evidence-gates"
 
 
 # ══════════════════════════════════════════════════
@@ -317,9 +317,7 @@ class DetectionEngine:
         # engine.findings and needs to see correlated_risk summary
         # findings (emitted here) to mention them in the narrative.
         from app.detection.risk_scoring import aggregate_process_risk
-        from app.detection.remote_access import detect_remote_access_overlap
         aggregate_process_risk(self)
-        detect_remote_access_overlap(self)
 
         behavioral = self._correlate_behavior()
         self._enrich_source_files(data)
