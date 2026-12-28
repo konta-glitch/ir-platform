@@ -7,7 +7,6 @@ No Velociraptor dependency.
 
 import json
 import logging
-import shutil
 import uuid
 import asyncio
 from pathlib import Path
@@ -26,6 +25,8 @@ from app.report_generator import generate_report, generate_markdown
 from app.html_report import generate_html
 from app.progress import get_tracker, STAGES
 from app.structured_logging import setup_logging, get_audit_logger
+from app.evidence_store import EvidenceStore, record_path, safe_filename
+from app.evidence_store import verify as verify_record
 from app.config import get_settings as _gs
 
 setup_logging(log_level=_gs().log_level)
@@ -35,6 +36,7 @@ audit = get_audit_logger()
 orchestrator = Orchestrator()
 collector = CollectorManager()
 image_analyzer = ImageAnalyzer()
+evidence_store = EvidenceStore(_gs().data_dir, retain=_gs().evidence_retain)
 
 
 @asynccontextmanager
@@ -133,6 +135,8 @@ async def anonymize_only(raw_data: str, use_llm: bool = True):
         "mappings_count": len(result.mappings),
         "mappings": [m.model_dump() for m in result.mappings],
         "model_used": result.model_used,
+        "complete": result.complete,
+        "warnings": result.warnings,
     }
 
 
@@ -166,14 +170,13 @@ async def upload_collector_results(
     allow_cloud: bool = Form(True),
 ):
     """Upload collector results (ZIP/JSON) for automated analysis."""
-    upload_dir = Path(get_settings().data_dir) / "uploads"
-    upload_dir.mkdir(parents=True, exist_ok=True)
-    file_path = upload_dir / file.filename
-
-    with open(file_path, "wb") as f:
-        shutil.copyfileobj(file.file, f)
-
-    logger.info(f"Uploaded: {file.filename} ({file_path.stat().st_size} bytes)")
+    file_path, evidence = await asyncio.to_thread(
+        evidence_store.receive, file.file, file.filename
+    )
+    logger.info(f"Uploaded: {file_path.name} ({evidence['size_bytes']} bytes, "
+                f"sha256 {evidence['sha256']})")
+    get_audit_logger().record("evidence_received", **{
+        k: evidence[k] for k in ("original_name", "sha256", "size_bytes", "retained")})
 
     try:
         upload_result = await collector.process_upload(str(file_path), title)
@@ -183,6 +186,7 @@ async def upload_collector_results(
                 "status": "error",
                 "message": upload_result["data"]["error"],
                 "filename": file.filename,
+                "evidence_integrity": evidence,
             }
 
         request = AnalyzeRequest(
@@ -193,7 +197,7 @@ async def upload_collector_results(
             allow_cloud=allow_cloud,
         )
         incident, stats = await orchestrator.analyze_structured(
-            upload_result["data"], request
+            upload_result["data"], request, evidence=evidence
         )
 
         return {
@@ -213,10 +217,7 @@ async def upload_collector_results(
         logger.error(f"Upload analysis failed: {e}", exc_info=True)
         raise HTTPException(500, f"Analysis failed: {e}")
     finally:
-        try:
-            file_path.unlink()
-        except Exception:
-            pass
+        evidence_store.discard_working_copy(file_path)
 
 
 # ══════════════════════════════════════════════════
@@ -276,6 +277,23 @@ async def analyze_collection_from_path(
     return {"job_id": job_id, "status": "started"}
 
 
+async def _hash_evidence(path: Path, source: str, progress=None) -> dict:
+    """Integrity record for evidence analysed in place; {} when switched off."""
+    if not get_settings().evidence_hash_paths:
+        return {}
+    last = [0]
+
+    def report(done: int) -> None:
+        if progress and done - last[0] >= 1_000_000_000:
+            last[0] = done
+            progress(f"Hashing evidence: {done / 1e9:.0f} GB")
+
+    record = await asyncio.to_thread(record_path, path, source, report)
+    get_audit_logger().record("evidence_received", **{
+        k: record[k] for k in ("original_name", "sha256", "size_bytes", "source")})
+    return record
+
+
 async def _run_collection_analysis(job_id: str, collection_path: str,
                                     title: str, allow_cloud: bool):
     """Background task: parse + analyze a collection with progress updates."""
@@ -284,6 +302,10 @@ async def _run_collection_analysis(job_id: str, collection_path: str,
     try:
         tracker.update(job_id, stage="upload", detail=f"Reading {path.name}")
         logger.info(f"[{job_id}] Analyzing collection: {path.name} ({path.stat().st_size / 1e9:.1f}GB)")
+
+        evidence = await _hash_evidence(
+            path, "collections folder",
+            lambda text: tracker.update(job_id, stage="upload", detail=text))
 
         tracker.update(job_id, stage="extract", detail="Extracting and parsing artifacts")
         if path.is_dir():
@@ -304,7 +326,7 @@ async def _run_collection_analysis(job_id: str, collection_path: str,
             allow_cloud=allow_cloud,
         )
         incident, stats = await orchestrator.analyze_structured(
-            upload_result["data"], request, job_id=job_id
+            upload_result["data"], request, job_id=job_id, evidence=evidence
         )
 
         tracker.complete(job_id, {
@@ -598,6 +620,9 @@ async def analyze_disk_image(
 
     try:
         logger.info(f"Starting image analysis: {image_path}")
+        if not Path(image_path).is_file():
+            raise HTTPException(404, f"Image not found: {image_path}")
+        evidence = await _hash_evidence(Path(image_path), "images folder")
         extracted = await image_analyzer.analyze_image(image_path, artifact_list)
 
         if "error" in extracted:
@@ -612,7 +637,9 @@ async def analyze_disk_image(
                     f"Extracted {extracted.get('image_info', {}).get('total_artifacts_extracted', 0)} artifacts.",
             allow_cloud=allow_cloud,
         )
-        incident, stats = await orchestrator.analyze_structured(extracted, request)
+        incident, stats = await orchestrator.analyze_structured(
+            extracted, request, evidence=evidence
+        )
 
         return {
             "status": "analyzed",
@@ -634,7 +661,10 @@ async def upload_disk_image(file: UploadFile = File(...)):
     """Upload a disk image file to the images volume."""
     images_dir = Path("/app/images")
     images_dir.mkdir(parents=True, exist_ok=True)
-    dest = images_dir / file.filename
+    dest = images_dir / safe_filename(file.filename)
+    if dest.exists():
+        raise HTTPException(409, f"{dest.name} already exists. Evidence is never "
+                                 f"overwritten — rename the file and upload it again.")
 
     logger.info(f"Receiving image upload: {file.filename}")
     with open(dest, "wb") as f:
@@ -742,6 +772,20 @@ async def regenerate_narrative(
         "attack_narrative": incident.raw_artifacts.get("attack_narrative", {}),
         "regenerated_with": incident.raw_artifacts.get("narrative_regenerated_with", {}),
     }
+
+
+@app.get("/api/incidents/{incident_id}/evidence/verify")
+async def verify_evidence(incident_id: str):
+    """Hash the stored evidence again and compare it with the intake hash."""
+    incident = orchestrator.get_incident(incident_id)
+    if not incident:
+        raise HTTPException(404, "Incident not found")
+    if not incident.evidence_integrity:
+        raise HTTPException(404, "No evidence hash was recorded for this incident")
+    result = await asyncio.to_thread(verify_record, incident.evidence_integrity)
+    get_audit_logger().record("evidence_verified", incident_id=incident_id,
+                              status=result["status"])
+    return result
 
 
 @app.post("/api/incidents/{incident_id}/deanonymize")

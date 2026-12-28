@@ -7,6 +7,8 @@ the service layer in the right order.  No forensic logic lives here.
 Pipeline (analyze_structured):
   1. IncidentService.create()         — allocate incident
   2. PipelineService.run()            — detection + sigma + correlation
+     assign_tiers()                   — how well each finding is proven
+     review_findings()                — second LLM examiner tries to refute them
   3. EscalationService.run_three_pass() — local LLM + cloud if needed
   4. LocalAnalyzer.generate_narrative() — attack narrative
   5. IncidentService.merge_detection_findings() + elevate_severity()
@@ -31,7 +33,10 @@ from app.models import (
     IncidentStatus,
     PipelineStats,
 )
-from app.anonymizer import Anonymizer
+from app.adversarial_review import review_findings
+from app.anonymizer import AnonymizationIncomplete, Anonymizer
+from app.confidence_tiers import assign_tiers, recount
+from app.finding_gates import gate_narrative, ground_analysis
 from app.local_analyzer import LocalAnalyzer
 from app.cloud_escalator import CloudEscalator
 from app.detection_engine import DetectionEngine, build_llm_context, ENGINE_VERSION
@@ -75,6 +80,7 @@ class Orchestrator:
         structured_data: dict,
         request: AnalyzeRequest,
         job_id: str | None = None,
+        evidence: dict | None = None,
     ) -> tuple[Incident, PipelineStats]:
         """
         Main pipeline entry point (collector upload / path-based collection).
@@ -131,6 +137,33 @@ class Orchestrator:
             tracker.update(job_id, detail=f"Found {detection_result['total_findings']} findings",
                            findings_count=detection_result["total_findings"])
 
+        # ── Step 1b: How well is each finding proven? ─────────────────────────
+
+        settings = get_settings()
+        with tracer.stage("evidence_tiers"):
+            await asyncio.to_thread(
+                assign_tiers, detection_result["findings"], structured_data)
+
+        # ── Step 1c: A second examiner tries to refute the serious ones ───────
+
+        review_summary: dict = {}
+        if settings.adversarial_review:
+            if job_id:
+                tracker.update(job_id, stage="llm_analysis",
+                               detail="Adversarial review of critical and high findings")
+            with tracer.stage("adversarial_review"):
+                review_summary = await review_findings(
+                    detection_result["findings"], structured_data,
+                    ask=lambda system, user: self.local._call_llm(
+                        system, user, timeout=settings.narrative_timeout),
+                    parse=self.local._parse_json,
+                    severities=settings.review_severities,
+                    batch_size=settings.review_batch_size,
+                    max_findings=settings.review_max_findings,
+                    concurrency=settings.narrative_concurrency,
+                    progress=lambda text: _progress("llm_analysis", text),
+                )
+
         # ── Step 2: LLM analysis (local → cloud) ──────────────────────────────
 
         if job_id:
@@ -149,6 +182,10 @@ class Orchestrator:
                 allow_cloud=request.allow_cloud,
                 cloud_threshold=request.cloud_threshold,
             )
+
+        # Before the engine's own IOCs are merged in: those are real by
+        # construction, the model's have to be checked.
+        ungrounded = ground_analysis(analysis, detection_context + "\n" + request.context)
 
         stats.local_analysis_confidence = analysis.overall_confidence
         stats.gaps_found                = escalation_decision.total_gaps_found
@@ -172,6 +209,7 @@ class Orchestrator:
                 )
             except Exception as exc:
                 logger.warning(f"Narrative pass failed: {exc}")
+        narrative = gate_narrative(narrative, detection_result["findings"])
         # ── RAG indexing — enable semantic search on this incident's findings ──
         try:
             from app.rag_engine import get_engine
@@ -200,9 +238,13 @@ class Orchestrator:
             analysis      = analysis,
             escalation    = escalation_decision,
             anonymization_mappings = escalation_decision.anonymization_mappings,
+            evidence_integrity = evidence or {},
             engine_version = ENGINE_VERSION,
             analyzed_at   = datetime.utcnow().isoformat(),
             raw_artifacts = {
+                "evidence_tiers":             recount(all_findings),
+                "review_summary":             review_summary,
+                "ungrounded_llm_output":      ungrounded,
                 "detection_summary":          detection_result["behavioral_summary"],
                 "detection_findings":         all_findings[:2000],
                 "detection_findings_total":   len(all_findings),
@@ -224,7 +266,7 @@ class Orchestrator:
         # ── Step 6: Persist agent data ─────────────────────────────────────────
 
         agent_blob = {
-            "structured_data":  AgentService.cap_structured_data(structured_data),
+            "structured_data":  await self.agent.save_rows(incident_id, structured_data),
             "detection_result": detection_result,
             "correlation_result": correlation_result,
         }
@@ -241,6 +283,9 @@ class Orchestrator:
             mitre_techniques=len(analysis.mitre_techniques),
             confidence=round(analysis.overall_confidence, 2),
             cloud_used=stats.cloud_used,
+            cloud_blocked=escalation_decision.blocked_reason,
+            evidence_sha256=(evidence or {}).get("sha256", ""),
+            evidence_tiers=recount(all_findings),
             duration_s=tracer.summary()["total_duration_s"],
             engine_version=ENGINE_VERSION,
         )
@@ -332,9 +377,13 @@ class Orchestrator:
             return {"message": "All items already resolved", "escalated": 0, "cloud_resolved": 0}
 
         summary = incident.analysis.summary if incident.analysis else ""
-        anon_gaps, anon_summary, mappings = await self.escalation._anonymize_for_cloud(
-            unresolved, summary
-        )
+        try:
+            anon_gaps, anon_summary, mappings = await self.escalation._anonymize_for_cloud(
+                unresolved, summary
+            )
+        except AnonymizationIncomplete as exc:
+            raise ValueError(f"Nothing was sent to the cloud. {exc} "
+                             f"Check that LM Studio is running and try again.") from exc
         enriched_anon = await self.cloud.escalate(items=anon_gaps, incident_summary=anon_summary)
         enriched = self.escalation._deanonymize_gaps(enriched_anon, mappings)
 
@@ -447,6 +496,7 @@ class Orchestrator:
             logger.warning(f"Narrative regeneration failed [{incident_id}]: {exc}")
             return incident
 
+        narrative = gate_narrative(narrative, incident.raw_artifacts.get("detection_findings", []))
         if narrative:
             arts = dict(incident.raw_artifacts)
             arts["attack_narrative"] = narrative

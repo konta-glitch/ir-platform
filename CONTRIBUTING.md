@@ -87,6 +87,9 @@ detection logic itself.
 - [ ] `pytest` passes (from `backend/`)
 - [ ] `./scripts/verify-build.sh` passes
 - [ ] New parser/detector/route is a single-file addition where possible
+- [ ] A parser that skips or shortens data calls `note_limit()`
+- [ ] New artifact types are listed in `backend/app/knowledge/tiering.yaml`
+- [ ] Rule changes checked with `scripts/accuracy.py` (see `docs/ACCURACY.md`)
 - [ ] No business logic leaked into `main.py` or `orchestrator.py`
 - [ ] No large downloaded rulesets, data dumps, or secrets committed
       (check `git status` against `.gitignore`)

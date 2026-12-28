@@ -12,6 +12,8 @@ from __future__ import annotations
 import re
 import logging
 
+from app.detection.base import location_of
+
 logger = logging.getLogger(__name__)
 
 
@@ -55,7 +57,7 @@ def detect_file_anomalies(engine, key: str, rows: list[dict]) -> None:
                     engine._add_finding(
                         "suspicious_file", "medium",
                         f"Executable in suspicious location",
-                        f"Executable file in {desc}: {path}",
+                        f"Executable file in {location_of(desc)}: {path}",
                         key, {"row_index": idx, "path": path},
                         score=45, mitre="T1036",
                     )

@@ -18,8 +18,10 @@ the responder.
 from __future__ import annotations
 
 import html
-from app.evidence_format import why_it_matters, evidence_fields
 import json
+
+from app.evidence_format import why_it_matters, evidence_fields
+from app.report_generator import TIER_LEGEND, _strength_lines, coverage_sentence
 
 
 # ── palette / tokens ────────────────────────────────────────────────────────
@@ -85,6 +87,8 @@ def generate_html(report: dict) -> str:
             "occurrences": f.get("occurrences", 1),
             "score": f.get("score", 0),
             "why": why_it_matters(f),
+            "tier": f.get("tier", ""),
+            "strength": _plain_strength(f),
             "evidence": [
                 {"label": lbl, "value": val, "raw": raw}
                 for lbl, val, raw in evidence_fields(f)
@@ -108,6 +112,10 @@ def generate_html(report: dict) -> str:
         summary=_esc(summ.get("summary", "")),
         confidence_expl=_esc(summ.get("confidence_explanation", "")),
         metrics_html=_render_metrics(metrics),
+        integrity_html=_render_integrity(report.get("evidence_integrity") or {}),
+        coverage_html=_render_coverage(report.get("coverage") or {}),
+        tier_html=_render_tiers(summ.get("evidence_tiers") or {},
+                                report.get("review_summary") or {}),
         mitre_html=_render_mitre(mitre_cov, techniques),
         narrative_html=_render_narrative(narrative),
         ioc_html=_render_iocs(iocs),
@@ -118,6 +126,57 @@ def generate_html(report: dict) -> str:
         findings_json=findings_json,
         finding_count=len(findings),
     )
+
+
+def _plain_strength(f: dict) -> list[str]:
+    """The Markdown lines about evidence strength, without the Markdown."""
+    return [ln.strip().lstrip("- ").replace("**", "").replace("`", "")
+            for ln in _strength_lines(f)]
+
+
+def _render_tiers(tiers: dict, review: dict) -> str:
+    if not tiers:
+        return ""
+    cells = "".join(f'<div class="metric"><div class="metric-v">{int(n)}</div>'
+                    f'<div class="metric-l">{_esc(t.capitalize())}</div></div>'
+                    for t, n in tiers.items())
+    text = _esc(TIER_LEGEND)
+    if review.get("eligible"):
+        text += (f" A second pass of the language model tried to refute "
+                 f"{int(review['reviewed'])} of the {int(review['eligible'])} critical and high "
+                 f"findings: {int(review['supported'])} supported, "
+                 f"{int(review['contradicted'])} contradicted, "
+                 f"{int(review['unverifiable'])} not verifiable.")
+    return (f'<section class="block"><h2>How well is it proven?</h2>'
+            f'<div class="metrics">{cells}</div><p class="conf-expl">{text}</p></section>')
+
+
+def _render_integrity(rec: dict) -> str:
+    if not rec:
+        return ""
+    rows = [("Evidence", rec.get("original_name")), ("SHA-256", rec.get("sha256")),
+            ("MD5", rec.get("md5")), ("Size", f"{rec.get('size_bytes', 0):,} bytes"),
+            ("Files", rec.get("file_count")), ("Received", rec.get("received_at")),
+            ("Original kept", "yes" if rec.get("retained") else "no, only the hash")]
+    body = "".join(f"<tr><th>{_esc(k)}</th><td class='mono val'>{_esc(v)}</td></tr>"
+                   for k, v in rows if v)
+    return (f'<section class="block"><h2>Evidence integrity</h2>'
+            f'<table class="grid">{body}</table></section>')
+
+
+def _render_coverage(cov: dict) -> str:
+    if not cov:
+        return ""
+    gaps = [(a["artifact"], a.get("reason", "")) for a in cov.get("per_artifact", [])
+            if not a.get("fully_scanned", True)]
+    gaps += [(a["artifact"], a["reason"]) for a in cov.get("not_scanned", [])]
+    table = ""
+    if gaps:
+        table = ('<table class="grid"><tr><th>Not fully examined</th><th>Why</th></tr>'
+                 + "".join(f"<tr><td class='mono'>{_esc(n)}</td><td>{_esc(r)}</td></tr>"
+                           for n, r in gaps) + "</table>")
+    return (f'<section class="block"><h2>Data coverage</h2>'
+            f'<p>{_esc(coverage_sentence(cov).replace("**", ""))}</p>{table}</section>')
 
 
 def _render_metrics(m: dict) -> str:
@@ -412,6 +471,7 @@ _TEMPLATE = """<!DOCTYPE html>
       <p class="conf-expl">{confidence_expl}</p>
     </section>
     <section class="block"><h2>At a glance</h2><div class="metrics">{metrics_html}</div></section>
+    {tier_html}
     {narrative_html}
     <section class="block"><h2>MITRE ATT&CK coverage</h2>{mitre_html}</section>
     {recs_html}
@@ -435,6 +495,8 @@ _TEMPLATE = """<!DOCTYPE html>
     </section>
     <section class="block"><h2>Indicators of compromise</h2>{ioc_html}</section>
     <section class="block"><h2>Attack timeline</h2>{timeline_html}</section>
+    {coverage_html}
+    {integrity_html}
   </div>
 </div>
 
@@ -444,6 +506,13 @@ _TEMPLATE = """<!DOCTYPE html>
   const SEV = {sev_colors_json};
   const FINDINGS = {findings_json};
   let activeSev = "all";
+
+  // Titles, paths and event text come from the examined machine. Without this,
+  // a file whose name contains an HTML tag would run code in the analyst's browser.
+  function esc(v) {{
+    return String(v ?? '').replace(/[&<>"']/g, c => (
+      {{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}})[c]);
+  }}
 
   function setLayer(which, btn) {{
     document.querySelectorAll('.layers button').forEach(b=>b.classList.remove('on'));
@@ -464,14 +533,16 @@ _TEMPLATE = """<!DOCTYPE html>
     const rows = FINDINGS.filter(f => {{
       if (activeSev!=='all' && f.severity!==activeSev) return false;
       if (!q) return true;
-      return (f.id+' '+f.title+' '+f.category+' '+f.mitre+' '+f.description).toLowerCase().includes(q);
+      return (f.id+' '+f.title+' '+f.category+' '+f.tier+' '+f.mitre+' '+f.description).toLowerCase().includes(q);
     }});
     if (!rows.length) {{ host.innerHTML = '<p class="empty">No findings match this filter.</p>'; return; }}
     host.innerHTML = rows.map((f, i) => {{
       const c = SEV[f.severity] || SEV.info;
       const occ = f.occurrences>1 ? `×${{f.occurrences}}` : '';
-      const mitre = f.mitre ? `<span>MITRE ${{f.mitre}}</span>` : '';
-      const why = f.why ? `<div class="fwhy"><span class="fwhy-l">Why it matters</span>${{f.why}}</div>` : '';
+      const mitre = f.mitre ? `<span>MITRE ${{esc(f.mitre)}}</span>` : '';
+      const why = f.why ? `<div class="fwhy"><span class="fwhy-l">Why it matters</span>${{esc(f.why)}}</div>` : '';
+      const strength = (f.strength||[]).length
+        ? `<div class="fwhy"><span class="fwhy-l">Evidence strength</span>${{f.strength.map(esc).join('<br>')}}</div>` : '';
       // Evidence: normal fields inline, raw/binary behind a toggle.
       const ev = f.evidence || [];
       const normal = ev.filter(e => !e.raw);
@@ -479,27 +550,28 @@ _TEMPLATE = """<!DOCTYPE html>
       let evHtml = '';
       if (normal.length) {{
         evHtml += '<dl class="fev">' + normal.map(e =>
-          `<dt>${{e.label}}</dt><dd>${{e.value}}</dd>`).join('') + '</dl>';
+          `<dt>${{esc(e.label)}}</dt><dd>${{esc(e.value)}}</dd>`).join('') + '</dl>';
       }}
       if (raw.length) {{
         const rid = 'raw'+i;
         evHtml += raw.map(e =>
           `<div class="fraw">
              <button class="fraw-t" onclick="document.getElementById('${{rid}}').classList.toggle('open')">
-               ▸ ${{e.label}} (raw bytes)
+               ▸ ${{esc(e.label)}} (raw bytes)
              </button>
-             <pre id="${{rid}}" class="fraw-b">${{e.value}}</pre>
+             <pre id="${{rid}}" class="fraw-b">${{esc(e.value)}}</pre>
            </div>`).join('');
       }}
       return `<div class="finding" style="--sev:${{c}}">
         <div class="finding-h">
-          <span class="fid">${{f.id}}</span>
-          <span class="ftitle">${{f.title}}</span>
-          <span class="fsev" style="--sev:${{c}}">${{f.severity}}</span>
+          <span class="fid">${{esc(f.id)}}</span>
+          <span class="ftitle">${{esc(f.title)}}</span>
+          <span class="fsev" style="--sev:${{c}}">${{esc(f.severity)}}</span>
         </div>
-        <div class="fmeta"><span>${{f.category}}</span>${{mitre}}<span>${{occ}}</span><span>score ${{f.score}}</span></div>
+        <div class="fmeta"><span>${{esc(f.category)}}</span>${{f.tier ? `<span>${{esc(f.tier)}}</span>` : ''}}${{mitre}}<span>${{esc(occ)}}</span><span>score ${{esc(f.score)}}</span></div>
         ${{why}}
-        <div class="fdesc">${{f.description||''}}</div>
+        ${{strength}}
+        <div class="fdesc">${{esc(f.description)}}</div>
         ${{evHtml}}
       </div>`;
     }}).join('');

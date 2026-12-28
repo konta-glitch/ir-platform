@@ -23,6 +23,9 @@ from pathlib import Path
 from datetime import datetime, timezone
 from typing import Any
 
+from app.config import get_settings
+from app.coverage import LIMITS_KEY, note_limit
+
 logger = logging.getLogger(__name__)
 
 
@@ -42,6 +45,10 @@ class ImageAnalyzer:
     """Analyzes forensic disk images using the dissect framework."""
 
     def __init__(self):
+        settings = get_settings()
+        self.max_rows = settings.image_max_rows
+        self.max_events = settings.image_max_events
+        self._notes: dict = {}
         self.images_dir = Path("/app/images")
         # Don't hard-fail at import (main.py builds this at module level). On a
         # bare CI runner /app isn't writable; degrade by skipping dir creation.
@@ -92,7 +99,9 @@ class ImageAnalyzer:
 
         Returns:
             Dict with extracted artifact data as JSON-serializable structures.
+            Limits that were hit are listed under "_parse_limits".
         """
+        self._notes = {}
         path = Path(image_path)
         if not path.exists():
             return {"error": f"Image not found: {image_path}"}
@@ -168,16 +177,30 @@ class ImageAnalyzer:
             logger.error(f"Failed to open image: {e}")
             results["error"] = f"Failed to open image: {e}"
 
+        results.update(self._notes)
+
         # Count total items
         total = sum(
             len(v) if isinstance(v, list) else 1
             for k, v in results.items()
-            if k not in ("image_info", "system_info", "error")
+            if k not in ("image_info", "system_info", "error", LIMITS_KEY)
         )
         results["image_info"]["total_artifacts_extracted"] = total
         logger.info(f"Extraction complete: {total} artifacts")
 
         return results
+
+    def _full(self, artifact: str, rows: list, limit: int | None = None) -> bool:
+        """True when the limit is reached — and then the report will say so."""
+        limit = limit or self.max_rows
+        if len(rows) < limit:
+            return False
+        note_limit(self._notes, artifact, f"stopped at the limit of {limit:,} rows", kept=limit)
+        return True
+
+    def _failed(self, artifact: str, error: Exception) -> None:
+        logger.warning(f"{artifact} extraction: {error}")
+        note_limit(self._notes, artifact, f"reading stopped early: {type(error).__name__}: {error}")
 
     def _extract_system_info(self, target) -> dict:
         info = {}
@@ -201,9 +224,11 @@ class ImageAnalyzer:
                     "sid": _safe_str(getattr(user, 'sid', '')),
                     "home": _safe_str(getattr(user, 'home', '')),
                 })
+                if self._full("users", users):
+                    break
         except Exception as e:
-            logger.warning(f"Users extraction: {e}")
-        return users[:200]
+            self._failed("users", e)
+        return users
 
     def _extract_services(self, target) -> list[dict]:
         services = []
@@ -216,9 +241,11 @@ class ImageAnalyzer:
                     "start_type": _safe_str(getattr(svc, 'start_type', '')),
                     "type": _safe_str(getattr(svc, 'type', '')),
                 })
+                if self._full("services", services):
+                    break
         except Exception as e:
-            logger.warning(f"Services extraction: {e}")
-        return services[:500]
+            self._failed("services", e)
+        return services
 
     def _extract_autoruns(self, target) -> list[dict]:
         autoruns = []
@@ -231,9 +258,11 @@ class ImageAnalyzer:
                     "value": _safe_str(getattr(entry, 'value', '')),
                     "source": _safe_str(getattr(entry, 'source', '')),
                 })
+                if self._full("autoruns", autoruns):
+                    break
         except Exception as e:
-            logger.warning(f"Autoruns extraction: {e}")
-        return autoruns[:500]
+            self._failed("autoruns", e)
+        return autoruns
 
     def _extract_eventlogs(self, target) -> list[dict]:
         events = []
@@ -255,10 +284,13 @@ class ImageAnalyzer:
                         "provider": _safe_str(getattr(record, 'Provider_Name', '')),
                         "data": _safe_str(record)[:800],
                     })
-                if len(events) >= 5000:
+                if self._full("eventlogs", events, self.max_events):
                     break
         except Exception as e:
-            logger.warning(f"Eventlog extraction: {e}")
+            self._failed("eventlogs", e)
+        note_limit(self._notes, "eventlogs",
+                   f"only {len(interesting_ids)} security-relevant event ids were read from "
+                   f"the image; export the EVTX files for the complete logs")
         return events
 
     def _extract_prefetch(self, target) -> list[dict]:
@@ -271,9 +303,11 @@ class ImageAnalyzer:
                     "last_run": _safe_str(getattr(pf, 'last_run', '')),
                     "path": _safe_str(getattr(pf, 'path', '')),
                 })
+                if self._full("prefetch", prefetch):
+                    break
         except Exception as e:
-            logger.warning(f"Prefetch extraction: {e}")
-        return prefetch[:500]
+            self._failed("prefetch", e)
+        return prefetch
 
     def _extract_tasks(self, target) -> list[dict]:
         tasks = []
@@ -287,9 +321,11 @@ class ImageAnalyzer:
                     "author": _safe_str(getattr(task, 'author', '')),
                     "enabled": getattr(task, 'enabled', None),
                 })
+                if self._full("tasks", tasks):
+                    break
         except Exception as e:
-            logger.warning(f"Tasks extraction: {e}")
-        return tasks[:200]
+            self._failed("tasks", e)
+        return tasks
 
     def _extract_timeline(self, target) -> list[dict]:
         """Extract recently modified files from the filesystem."""
@@ -320,18 +356,18 @@ class ImageAnalyzer:
                                 })
                             except Exception:
                                 continue
-                        if len(entries) >= 2000:
+                        if self._full("timeline", entries):
                             break
                 except Exception:
                     continue
-                if len(entries) >= 2000:
+                if len(entries) >= self.max_rows:
                     break
         except Exception as e:
-            logger.warning(f"Timeline extraction: {e}")
+            self._failed("timeline", e)
 
         # Sort by modified time, most recent first
         entries.sort(key=lambda x: x.get("modified", ""), reverse=True)
-        return entries[:1000]
+        return entries
 
     def _extract_browser(self, target) -> list[dict]:
         history = []
@@ -343,10 +379,10 @@ class ImageAnalyzer:
                     "title": _safe_str(getattr(entry, 'title', '')),
                     "visit_time": _safe_str(getattr(entry, 'ts', '')),
                 })
-                if len(history) >= 1000:
+                if self._full("browser", history):
                     break
         except Exception as e:
-            logger.warning(f"Browser extraction: {e}")
+            self._failed("browser", e)
         return history
 
     def _extract_registry_autoruns(self, target) -> list[dict]:
@@ -370,7 +406,7 @@ class ImageAnalyzer:
                 except Exception:
                     continue
         except Exception as e:
-            logger.warning(f"Registry autoruns extraction: {e}")
+            self._failed("registry_autoruns", e)
         return entries
 
     def _extract_amcache(self, target) -> list[dict]:
@@ -387,10 +423,10 @@ class ImageAnalyzer:
                     "last_modified": _safe_str(getattr(entry, 'last_modified', '')),
                     "install_date": _safe_str(getattr(entry, 'install_date', '')),
                 })
-                if len(entries) >= 1000:
+                if self._full("amcache", entries):
                     break
         except Exception as e:
-            logger.warning(f"Amcache extraction: {e}")
+            self._failed("amcache", e)
         return entries
 
     def _extract_shimcache(self, target) -> list[dict]:
@@ -403,10 +439,10 @@ class ImageAnalyzer:
                     "last_modified": _safe_str(getattr(entry, 'last_modified', '')),
                     "index": getattr(entry, 'index', None),
                 })
-                if len(entries) >= 1000:
+                if self._full("shimcache", entries):
                     break
         except Exception as e:
-            logger.warning(f"Shimcache extraction: {e}")
+            self._failed("shimcache", e)
         return entries
 
     def _extract_userassist(self, target) -> list[dict]:
@@ -420,10 +456,10 @@ class ImageAnalyzer:
                     "last_executed": _safe_str(getattr(entry, 'last_execution_date_time', '')),
                     "focus_time": getattr(entry, 'application_focus_duration', 0),
                 })
-                if len(entries) >= 500:
+                if self._full("userassist", entries):
                     break
         except Exception as e:
-            logger.warning(f"UserAssist extraction: {e}")
+            self._failed("userassist", e)
         return entries
 
     def _extract_recyclebin(self, target) -> list[dict]:
@@ -436,10 +472,10 @@ class ImageAnalyzer:
                     "deleted_time": _safe_str(getattr(entry, 'deleted_time', '')),
                     "filesize": getattr(entry, 'filesize', 0),
                 })
-                if len(entries) >= 500:
+                if self._full("recyclebin", entries):
                     break
         except Exception as e:
-            logger.warning(f"Recycle Bin extraction: {e}")
+            self._failed("recyclebin", e)
         return entries
 
     def _extract_shellbags(self, target) -> list[dict]:
@@ -453,8 +489,8 @@ class ImageAnalyzer:
                     "last_modified": _safe_str(getattr(entry, 'last_write', '')),
                     "creation": _safe_str(getattr(entry, 'creation_date', '')),
                 })
-                if len(entries) >= 500:
+                if self._full("shellbags", entries):
                     break
         except Exception as e:
-            logger.warning(f"Shellbags extraction: {e}")
+            self._failed("shellbags", e)
         return entries

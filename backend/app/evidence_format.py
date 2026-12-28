@@ -47,8 +47,17 @@ _CATEGORY_WHY = {
         "correlating with the process that opened it and known-bad IOCs.",
     "network": "Network activity flagged by the detection engine. Pair it with "
         "the owning process and timeline to judge intent.",
-    "execution_evidence": "Artefacts (Prefetch/Amcache) showing a binary ran on "
-        "this host — useful for proving execution even if the file is gone.",
+    "implant_config": "The configuration of a command-and-control implant was "
+        "read out of the file. It names the attacker's server: block it and look "
+        "for other hosts that contacted it.",
+    "device_install": "A USB device that can type commands by itself was "
+        "connected. Someone needed physical access, so check who and when.",
+    "timestamp_anomaly": "A file's creation time looks set back, which hides it "
+        "from a timeline. Installers can do the same, so confirm with other traces.",
+    "program_presence": "The file was on this host, even if it has since been "
+        "deleted. This does not show that it ran.",
+    "execution_evidence": "An artefact the system writes when a program runs — "
+        "useful for proving execution even if the file is gone.",
     "execution": "Evidence of code execution. On its own it's expected on any "
         "live host; what matters is WHAT ran and whether it belongs.",
     "discovery": "Reconnaissance-style activity (enumerating files, processes, "

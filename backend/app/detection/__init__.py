@@ -31,6 +31,7 @@ app/detection_engine.py.
 
 from __future__ import annotations
 
+from app.coverage import limits_text
 from app.detection.base import (
     DetectionEngine, ENGINE_VERSION, register_route, register_additional_pass,
 )
@@ -45,13 +46,17 @@ from app.detection.auth_patterns import detect_auth_patterns
 from app.detection.defender import detect_mplog_events
 from app.detection.persistence import detect_persistence_registry, detect_lnk
 from app.detection.execution_evidence import (
-    detect_execution, detect_shimcache, detect_userassist, detect_shellbags,
+    detect_execution, detect_amcache, detect_shimcache, detect_userassist,
+    detect_shellbags,
 )
 from app.detection.file_anomalies import detect_file_anomalies
 from app.detection.yara_findings import detect_yara_matches
 from app.detection.hash_reputation import detect_hash_reputation
 from app.detection.generic import detect_generic  # noqa: F401 — used as fallback in base.py
 from app.detection.textlogs import detect_textlogs
+from app.detection.implant_config import detect_implant_config
+from app.detection.devices import detect_devices
+from app.detection.timestomp import detect_mft
 
 # ══════════════════════════════════════════════════
 # Route registration — order matters (first match wins)
@@ -64,6 +69,9 @@ from app.detection.textlogs import detect_textlogs
 # generic "prefetch|amcache" execution-evidence bucket).
 
 register_route(["yara_matches", "yara"], detect_yara_matches)
+register_route(["cobaltstrike_config"], detect_implant_config)
+register_route(["device_install_inventory"], detect_devices)
+register_route(["mft"], detect_mft)
 register_route(["pslist", "process", "pstree"], detect_processes)
 register_route(["dns"], detect_dns_anomalies)
 register_route(["netstat", "network", "connection"], detect_network)
@@ -75,7 +83,8 @@ register_route(["evtx", "eventlog", "event", "logon"], detect_eventlogs)
 register_route(["shimcache", "appcompatcache"], detect_shimcache)
 register_route(["userassist"], detect_userassist)
 register_route(["shellbag"], detect_shellbags)
-register_route(["prefetch", "amcache"], detect_execution)
+register_route(["amcache"], detect_amcache)
+register_route(["prefetch"], detect_execution)
 register_route(["registry", "run", "autorun", "startup"], detect_persistence_registry)
 register_route(["lnk", "shortcut"], detect_lnk)
 register_route(["searchglobs", "matches", "metadata", "upload"], detect_file_anomalies)
@@ -174,6 +183,13 @@ def build_llm_context(detection_result: dict, max_findings: int = 200) -> str:
             f"\n[{finding['id']}] {finding['severity'].upper()} | "
             f"{finding['category']} | MITRE: {finding['mitre'] or 'N/A'}{occ_str}"
         )
+        if finding.get("tier"):
+            et = finding.get("evidence_tier", {})
+            lines.append(f"  Evidence strength: {finding['tier']} (that {et.get('claim', '?')}; "
+                         f"seen in: {', '.join(et.get('classes', [])) or 'none'})")
+        if finding.get("review", {}).get("verdict") in ("CONTRADICTED", "UNVERIFIABLE"):
+            lines.append(f"  Second examiner: {finding['review']['verdict']} — "
+                         f"{finding['review'].get('reason', '')}")
         lines.append(f"  Title: {finding['title']}")
         lines.append(f"  Detail: {finding['description']}")
         locator = finding["evidence"].get("locator") or f"{finding['artifact']} (row {finding['evidence'].get('row_index', 'N/A')})"
@@ -189,6 +205,11 @@ def build_llm_context(detection_result: dict, max_findings: int = 200) -> str:
     if detection_result["total_findings"] > max_findings:
         lines.append(f"\n... and {detection_result['total_findings'] - max_findings} more findings "
                     f"(lower severity, omitted for brevity)")
+
+    gaps = limits_text(detection_result.get("coverage", {}))
+    if gaps:
+        lines.append("\n=== DATA NOT FULLY EXAMINED (absence here proves nothing) ===")
+        lines.append(gaps)
 
     lines.append("\n=== COLLECTION STATISTICS ===")
     for key, val in detection_result.get("statistics", {}).items():

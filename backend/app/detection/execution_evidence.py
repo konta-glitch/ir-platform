@@ -1,17 +1,15 @@
 """
-detection/execution_evidence.py — execution evidence: Prefetch/Amcache,
-Shimcache, UserAssist, Shellbags.
+detection/execution_evidence.py — Prefetch, Amcache, Shimcache, UserAssist,
+Shellbags.
 
-All four artifact types answer some version of "did this binary run / get
-accessed", just via different OS subsystems, which is why they're grouped
-in one module:
+They all help answer "did this run?", but they do NOT prove the same thing, and
+the report must not say they do (sources: app/knowledge/windows):
 
-  - Prefetch/Amcache (detect_execution): the original, broadest execution
-    evidence — proves a binary ran, from the OS's own execution cache.
+  - Prefetch (detect_execution): written because a program ran. Proves execution.
 
-  - Shimcache (AppCompatCache): proves a binary EXECUTED at some point, even
-    if the file itself has since been deleted. Attackers who clean up their
-    payload often forget this survives. High value for "did X run?" questions.
+  - Amcache (detect_amcache) and Shimcache (detect_shimcache): prove the file was
+    PRESENT on the system. Since Windows 8 neither proves that it ran. Still very
+    useful: the entry often survives after an attacker deletes the file.
 
   - UserAssist: proves a program was launched via GUI (double-click / Start
     menu), with a run count and last-execution timestamp. Complements
@@ -27,6 +25,8 @@ import re
 import logging
 from collections import Counter
 from typing import Any
+
+from app.detection.base import location_of
 
 logger = logging.getLogger(__name__)
 
@@ -72,11 +72,11 @@ def _safe(value: Any) -> str:
 
 
 # ══════════════════════════════════════════════════
-# Prefetch / Amcache execution evidence (core)
+# Prefetch execution evidence (core)
 # ══════════════════════════════════════════════════
 
 def detect_execution(engine, key: str, rows: list[dict]) -> None:
-    """Prefetch/Amcache execution evidence — proves a binary ran."""
+    """Prefetch — proves a binary ran."""
     for idx, entry in enumerate(rows):
         name = engine._get(entry, ["Name", "name", "Executable", "executable", "FileName"])
         path = engine._get(entry, ["Path", "path", "FullPath"])
@@ -84,6 +84,8 @@ def detect_execution(engine, key: str, rows: list[dict]) -> None:
         evidence = {"row_index": idx, "name": name, "path": path}
 
         full = f"{name} {path}"
+        # Prefetch stores the full device path only inside the .pf file, so with
+        # name-only rows this check stays quiet by design.
         for pattern, desc, sev in engine._check_suspicious_paths(full, proc_name=name):
             engine._add_finding(
                 "execution", "medium",
@@ -101,12 +103,32 @@ def detect_execution(engine, key: str, rows: list[dict]) -> None:
 # Detectors — each takes (add_finding_fn, key, rows) and is self-contained
 # ══════════════════════════════════════════════════
 
+def detect_amcache(engine, key: str, rows: list[dict]) -> None:
+    """Amcache: proves the file was present (and gives its SHA-1), not that it ran."""
+    for idx, entry in enumerate(rows):
+        name = engine._get(entry, ["Name", "name", "Executable", "executable", "FileName"])
+        path = engine._get(entry, ["Path", "path", "FullPath", "LowerCaseLongPath"])
+        evidence = {"row_index": idx, "name": name, "path": path}
+        sha1 = engine._get(entry, ["sha1", "SHA1"])
+        if sha1:
+            evidence["sha1"] = sha1
+        for pattern, desc, sev in engine._check_suspicious_paths(f"{name} {path}", proc_name=name):
+            engine._add_finding(
+                "program_presence", "medium",
+                "Amcache: program present in suspicious path",
+                f"Amcache recorded '{name or path}' in {location_of(desc)}: {path}. This proves the "
+                f"file was on the system, not that it ran — check Prefetch, UserAssist "
+                f"or BAM for execution.",
+                key, evidence,
+                score=40, mitre="T1036.005",
+            )
+
+
 def detect_shimcache(engine, key: str, rows: list[dict]) -> None:
     """
-    Shimcache / AppCompatCache: each entry proves a binary executed (or was
-    at least present and cached by the compatibility subsystem) at some
-    point. The file itself may be long gone — this is often the LAST
-    surviving evidence of execution after an attacker deletes their tooling.
+    Shimcache / AppCompatCache: each entry proves a file was present at that
+    path. It does not prove execution on Windows 8 and later. The file itself
+    may be long gone — this is often the last trace of a deleted tool.
     """
     path_counter: Counter = Counter()
 
@@ -122,24 +144,25 @@ def detect_shimcache(engine, key: str, rows: list[dict]) -> None:
         for pattern, desc, sev in SUSPICIOUS_EXEC_PATHS:
             if re.search(pattern, path, re.IGNORECASE):
                 engine._add_finding(
-                    "execution_evidence", sev,
-                    f"Shimcache: {desc}",
-                    f"AppCompatCache shows execution evidence for '{path}' "
-                    f"(last modified: {last_modified}). The source binary may "
-                    f"no longer exist on disk — this cache often survives "
-                    f"after the file is deleted.",
+                    "program_presence", sev,
+                    f"Shimcache: program present in {location_of(desc)}",
+                    f"AppCompatCache lists '{path}' (file last modified: "
+                    f"{last_modified}). This proves the file was at that path, not "
+                    f"that it ran — check Prefetch, UserAssist or BAM. The entry "
+                    f"often survives after the file is deleted.",
                     key, evidence,
-                    score=55 if sev == "medium" else 70,
-                    mitre="T1218",  # System Binary Proxy Execution (generic LOLBin)
+                    score=45 if sev == "medium" else 60,
+                    mitre="T1036.005",  # Masquerading: Match Legitimate Name or Location
                 )
 
         if DOUBLE_EXTENSION.search(path):
             engine._add_finding(
-                "execution_evidence", "high",
-                "Shimcache: double-extension masquerade executed",
-                f"AppCompatCache shows execution of '{path}', which uses a "
-                f"double extension to disguise an executable as a document — "
-                f"a common phishing-payload trick.",
+                "program_presence", "high",
+                "Shimcache: double-extension masquerade present",
+                f"AppCompatCache lists '{path}', which uses a double extension "
+                f"to disguise an executable as a document — a common "
+                f"phishing-payload trick. The entry shows the file was present, "
+                f"not that it was opened.",
                 key, evidence,
                 score=80, mitre="T1036.007",  # Masquerading: Double File Extension
             )

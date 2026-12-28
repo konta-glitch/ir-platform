@@ -23,6 +23,14 @@ const C = {
   green: "#5DCAA5",
 };
 
+// Evidence strength: how well a finding is proven, separate from severity.
+const TIER = {
+  CONFIRMED:   { c: "#5DCAA5", hint: "Independent kinds of evidence agree, or the record can exist only if it happened" },
+  LIKELY:      { c: "#378ADD", hint: "One source that can prove it" },
+  SUSPECTED:   { c: "#EF9F27", hint: "A lead that still has to be checked" },
+  UNCONFIRMED: { c: "#888", hint: "The review found evidence against it" },
+};
+
 const SEVERITY = {
   critical: { bg: "#501313", fg: "#F7C1C1", b: "#A32D2D" },
   high:     { bg: "#4A1B0C", fg: "#F5C4B3", b: "#993C1D" },
@@ -794,8 +802,8 @@ function ReportView({ incidentId, onBack }) {
         </div>
         <p style={{ margin: "0 0 12px", fontSize: 12, color: C.dim, lineHeight: 1.6 }}>
           The agent queries the actual collected data with tools — searching IOCs, inspecting findings,
-          tracing process trees — and reasons step by step until it reaches a verdict. Every claim is
-          grounded in a tool result, never guessed.
+          tracing process trees — and reasons step by step until it reaches a verdict. Cited findings are
+          checked automatically before the verdict is shown.
         </p>
 
         {!investigating && (
@@ -840,11 +848,11 @@ function ReportView({ incidentId, onBack }) {
             {investigation.error}
           </div>
         )}
-        {investigation?.verdict && investigation.verdict.compromised !== null && (
+        {investigation?.verdict && (investigation.verdict.compromised !== null || investigation.verdict.gate_notes?.length > 0) && (
           <div style={{ padding: "12px 16px", borderRadius: 8, background: C.surface2 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
-              <span style={{ fontSize: 13, fontWeight: 600, color: investigation.verdict.compromised ? C.red : C.green }}>
-                {investigation.verdict.compromised ? "COMPROMISED" : "NO COMPROMISE FOUND"}
+              <span style={{ fontSize: 13, fontWeight: 600, color: investigation.verdict.compromised === null ? C.amber : investigation.verdict.compromised ? C.red : C.green }}>
+                {investigation.verdict.compromised === null ? "INCONCLUSIVE" : investigation.verdict.compromised ? "COMPROMISED" : "NO COMPROMISE FOUND"}
               </span>
               <span style={{ fontSize: 11, color: C.dim }}>
                 confidence {Math.round((investigation.verdict.confidence || 0) * 100)}%
@@ -853,6 +861,14 @@ function ReportView({ incidentId, onBack }) {
             <p style={{ margin: "0 0 10px", fontSize: 13, color: C.text, lineHeight: 1.6 }}>
               {investigation.verdict.summary}
             </p>
+            {investigation.verdict.gate_notes?.length > 0 && (
+              <div style={{ marginBottom: 10, padding: "8px 10px", borderRadius: 6, background: C.amber + "11", borderLeft: `3px solid ${C.amber}`, fontSize: 12, color: C.muted }}>
+                <div style={{ color: C.amber, marginBottom: 2 }}>
+                  {investigation.verdict.evidence_status === "UNSUPPORTED" ? "The model's conclusion was not accepted" : "Checked automatically"}
+                </div>
+                {investigation.verdict.gate_notes.map((n, i) => <div key={i}>{n}</div>)}
+              </div>
+            )}
             {investigation.verdict.attack_chain?.length > 0 && (
               <div style={{ marginBottom: 10 }}>
                 <div style={{ fontSize: 11, color: C.dim, marginBottom: 4 }}>Attack chain</div>
@@ -920,7 +936,10 @@ function ReportView({ incidentId, onBack }) {
       {/* Anonymization */}
       <Card>
         <h3 style={{ margin: "0 0 10px", fontSize: 15, fontWeight: 500 }}>Data anonymization</h3>
-        <div style={{ fontSize: 13, color: C.muted, marginBottom: 10 }}>{report.anonymization.total_redacted} identifiers redacted before analysis</div>
+        <div style={{ fontSize: 13, color: C.muted, marginBottom: 10 }}>{report.anonymization.total_redacted} identifiers redacted before anything was sent to the cloud</div>
+        {report.cloud_blocked && (
+          <div style={{ fontSize: 12, color: C.amber, marginBottom: 10 }}>Nothing was sent to the cloud. {report.cloud_blocked}</div>
+        )}
         {Object.keys(report.anonymization.by_category || {}).length > 0 && (
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
             {Object.entries(report.anonymization.by_category).sort((a,b) => b[1]-a[1]).map(([cat, count]) => (
@@ -1065,8 +1084,24 @@ function ReportView({ incidentId, onBack }) {
             Automated detection findings ({report.detection_findings.length})
           </h3>
           <p style={{ margin: "0 0 12px", fontSize: 12, color: C.dim }}>
-            Every row of collected data was scanned by the detection engine. Findings below include evidence pointers.
+            {report.coverage?.complete === true
+              ? "Every collected row was examined. "
+              : "See Data coverage below for what was and was not examined. "}
+            Findings include evidence pointers.
           </p>
+
+          {Object.values(report.executive_summary?.evidence_tiers || {}).some(Boolean) && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 12, fontSize: 11, color: C.muted }}>
+              <span>How well proven:</span>
+              {Object.entries(report.executive_summary.evidence_tiers).map(([t, n]) => (
+                <span key={t} title={TIER[t]?.hint} style={{ color: TIER[t]?.c }}>{t} {n}</span>
+              ))}
+              {report.review_summary?.eligible > 0 && (
+                <span>· Adversarial review: {report.review_summary.reviewed} of {report.review_summary.eligible} done,
+                  {" "}{report.review_summary.contradicted} contradicted</span>
+              )}
+            </div>
+          )}
 
           {report.detection_summary?.attack_chains?.length > 0 && (
             <div style={{ marginBottom: 14, padding: "10px 14px", borderRadius: 8, background: C.red + "11", borderLeft: `3px solid ${C.red}` }}>
@@ -1131,6 +1166,9 @@ function ReportView({ incidentId, onBack }) {
                         const vl = { true_positive: "TP", false_positive: "FP", benign: "benign", needs_review: "review" }[v] || v;
                         return <span style={{ fontSize: 9, padding: "1px 7px", borderRadius: 10, fontWeight: 700, textTransform: "uppercase", background: vc + "22", color: vc, border: `1px solid ${vc}55` }}>{vl}</span>;
                       })()}
+                      {f.tier && (
+                        <span title={TIER[f.tier]?.hint} style={{ fontSize: 9, padding: "1px 7px", borderRadius: 10, fontWeight: 600, color: TIER[f.tier]?.c, border: `1px solid ${TIER[f.tier]?.c}55` }}>{f.tier}</span>
+                      )}
                       {f.mitre && <code style={{ fontSize: 10, color: C.accent }}>{f.mitre}</code>}
                       <span style={{ fontSize: 9, padding: "1px 8px", borderRadius: 10, textTransform: "uppercase", fontWeight: 600, background: sevColor + "22", color: sevColor }}>{f.severity}</span>
                     </span>
@@ -1140,6 +1178,29 @@ function ReportView({ incidentId, onBack }) {
                     <div style={{ fontSize: 11, color: C.dim, marginBottom: 6 }}>
                       Category: {f.category}
                     </div>
+                    {f.evidence_tier && (
+                      <div style={{ fontSize: 11, marginBottom: 8, padding: "6px 8px", borderRadius: 4, borderLeft: `2px solid ${TIER[f.tier]?.c}`, background: C.bg, lineHeight: 1.6 }}>
+                        <div>
+                          <strong style={{ color: TIER[f.tier]?.c }}>{f.tier}</strong> that {f.evidence_tier.claim}
+                          {f.evidence_tier.classes?.length > 0 && ` (sources: ${f.evidence_tier.classes.join(", ").replace(/_/g, " ")})`}
+                        </div>
+                        {f.evidence_tier.lowered_from && (
+                          <div>Lowered from {f.evidence_tier.lowered_from}: {f.evidence_tier.lowered_because}</div>
+                        )}
+                        {f.forensic_note?.does_not_prove?.length > 0 && (
+                          <div>{f.forensic_note.artifact} does not prove: {f.forensic_note.does_not_prove.join("; ")}</div>
+                        )}
+                        {f.tier !== "CONFIRMED" && f.forensic_note?.check_next?.length > 0 && (
+                          <div>To strengthen, check: {f.forensic_note.check_next.join(", ")}</div>
+                        )}
+                        {f.review && (
+                          <div>
+                            Adversarial review: {f.review.verdict || "not done"}{f.review.reason && ` — ${f.review.reason}`}
+                            {f.review.innocent_explanation && <div>Best innocent explanation: {f.review.innocent_explanation}</div>}
+                          </div>
+                        )}
+                      </div>
+                    )}
                     <div style={{ fontSize: 11, marginBottom: 8, padding: "5px 8px", borderRadius: 4, background: C.accent + "11", border: `1px solid ${C.accent}33` }}>
                       <span style={{ color: C.dim }}>Evidence: </span>
                       <span style={{ color: C.accent, fontFamily: "monospace", wordBreak: "break-all" }}>
@@ -1336,18 +1397,33 @@ function ReportView({ incidentId, onBack }) {
         </Card>
       )}
 
+      {report.evidence_integrity?.sha256 && <EvidenceIntegrity incidentId={incidentId} record={report.evidence_integrity} />}
+
       {/* Data Coverage — IR completeness proof */}
       {report.coverage?.per_artifact?.length > 0 ? (
         <Card>
           <h3 style={{ margin: "0 0 6px", fontSize: 15, fontWeight: 500 }}>Data coverage</h3>
-          <div style={{ padding: "10px 14px", borderRadius: 8, background: C.green + "11", border: `1px solid ${C.green}33`, marginBottom: 12 }}>
+          {(() => {
+            const cov = report.coverage;
+            const col = cov.complete ? C.green : C.amber;
+            return (
+          <div style={{ padding: "10px 14px", borderRadius: 8, background: col + "11", border: `1px solid ${col}33`, marginBottom: 12 }}>
             <div style={{ fontSize: 13, color: C.text }}>
-              <strong style={{ color: C.green }}>100% scanned</strong> — every row examined, no sampling.
+              {cov.complete === undefined
+                ? "Analysed by an older engine that did not record skipped data."
+                : cov.complete
+                  ? <><strong style={{ color: col }}>Complete</strong> — nothing was skipped or shortened.</>
+                  : <><strong style={{ color: col }}>Not complete</strong> — for the items below, the absence of a finding proves nothing.</>}
             </div>
             <div style={{ fontSize: 12, color: C.muted, marginTop: 4 }}>
-              {Number(report.coverage.total_rows_scanned).toLocaleString()} rows across {report.coverage.artifacts_scanned} artifacts
+              {Number(cov.total_rows_scanned).toLocaleString()} rows across {cov.artifacts_scanned} artifacts
             </div>
+            {cov.not_scanned?.map((a, i) => (
+              <div key={i} style={{ fontSize: 12, color: C.muted, marginTop: 4, wordBreak: "break-all" }}>Not examined: {a.artifact} — {a.reason}</div>
+            ))}
           </div>
+            );
+          })()}
           <div style={{ maxHeight: 300, overflowY: "auto" }}>
             <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse" }}>
               <thead>
@@ -1360,9 +1436,9 @@ function ReportView({ incidentId, onBack }) {
               <tbody>
                 {report.coverage.per_artifact.map((a, i) => (
                   <tr key={i} style={{ borderTop: `1px solid ${C.border}22` }}>
-                    <td style={{ padding: "4px 8px", color: C.muted, fontFamily: "monospace", wordBreak: "break-all" }}>{a.artifact}</td>
+                    <td style={{ padding: "4px 8px", color: C.muted, fontFamily: "monospace", wordBreak: "break-all" }}>{a.artifact}{a.reason && <div style={{ color: C.amber }}>{a.reason}</div>}</td>
                     <td style={{ padding: "4px 8px", textAlign: "right", color: C.text }}>{Number(a.rows_scanned).toLocaleString()}</td>
-                    <td style={{ padding: "4px 8px", textAlign: "center", color: C.green }}>{a.fully_scanned ? "✓" : "✗"}</td>
+                    <td style={{ padding: "4px 8px", textAlign: "center", color: a.fully_scanned ? C.green : C.amber }}>{a.fully_scanned ? "✓" : "✗"}</td>
                   </tr>
                 ))}
               </tbody>
@@ -1372,7 +1448,7 @@ function ReportView({ incidentId, onBack }) {
       ) : report.detection_statistics && Object.keys(report.detection_statistics).some(k => k.endsWith("_total_rows")) && (
         <Card>
           <h3 style={{ margin: "0 0 10px", fontSize: 15, fontWeight: 500 }}>Data coverage</h3>
-          <p style={{ margin: "0 0 10px", fontSize: 12, color: C.dim }}>Complete dataset analyzed — not sampled.</p>
+          <p style={{ margin: "0 0 10px", fontSize: 12, color: C.dim }}>Rows analyzed per artifact.</p>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
             {Object.entries(report.detection_statistics)
               .filter(([k]) => k.endsWith("_total_rows"))
@@ -1502,6 +1578,45 @@ const NODE_STYLE = {
   user:    { color: "#5DCAA5", shape: "circle", label: "User" },
   file:    { color: "#EF9F27", shape: "square", label: "File" },
 };
+
+function EvidenceIntegrity({ incidentId, record }) {
+  const [check, setCheck] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const verify = async () => {
+    setBusy(true);
+    try {
+      const r = await fetch(`${API}/incidents/${incidentId}/evidence/verify`);
+      const d = await r.json();
+      setCheck(r.ok ? d : { status: "error", detail: d.detail });
+    } catch (e) {
+      setCheck({ status: "error", detail: e.message });
+    }
+    setBusy(false);
+  };
+  const ok = check?.status === "unchanged";
+  return (
+    <Card>
+      <h3 style={{ margin: "0 0 10px", fontSize: 15, fontWeight: 500 }}>Evidence integrity</h3>
+      <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.8, wordBreak: "break-all" }}>
+        <div>{record.original_name} — {Number(record.size_bytes).toLocaleString()} bytes{record.file_count ? `, ${record.file_count} files` : ""}</div>
+        <div>SHA-256 <code style={{ color: C.text }}>{record.sha256}</code></div>
+        <div>Received {record.received_at} ({record.source}). Original kept: {record.retained ? "yes" : "no, only the hash"}</div>
+      </div>
+      {record.retained && (
+        <button onClick={verify} disabled={busy} style={{ marginTop: 10, padding: "5px 12px", borderRadius: 6, fontSize: 12, cursor: "pointer", border: `1px solid ${C.border2}`, background: "transparent", color: C.text }}>
+          {busy ? "Hashing…" : "Verify now"}
+        </button>
+      )}
+      {check && (
+        <div style={{ marginTop: 8, fontSize: 12, color: ok ? C.green : C.coral }}>
+          {ok ? "Unchanged since it was received."
+            : check.status === "changed" ? `CHANGED since it was received: ${check.changed_files?.join(", ")}`
+            : check.detail}
+        </div>
+      )}
+    </Card>
+  );
+}
 
 function EntityGraph({ incidentId }) {
   const [graph, setGraph] = useState(null);

@@ -72,6 +72,35 @@ class Settings(BaseSettings):
     # dropped. Set to "critical,high" to speed up at the cost of coverage.
     narrative_severities: str = "critical,high,medium,low,info"
 
+    # ── Evidence integrity ──
+    # Keep uploaded collections, read-only, under data/evidence/<sha256>/. Turn
+    # off to save disk space: the hash is still recorded, but the analysis can
+    # then not be repeated or verified later.
+    evidence_retain: bool = True
+    # Hash collections and images analysed from a folder before parsing them.
+    # About one minute per 60 GB on an SSD.
+    evidence_hash_paths: bool = True
+
+    # ── Investigation agent ──
+    # Characters of a tool result shown to the local model per step.
+    agent_result_chars: int = 4000
+
+    # ── Adversarial review ──
+    # A second LLM pass that tries to REFUTE the most serious findings before
+    # they reach the report. It can lower a finding's evidence tier, never raise
+    # it and never delete the finding.
+    adversarial_review: bool = True
+    review_severities: str = "critical,high"
+    review_batch_size: int = 4
+    # Upper limit per incident; the rest is reported as "not reviewed".
+    review_max_findings: int = 40
+
+    # ── Disk images ──
+    # Most rows read per artifact from a disk image. Hitting a limit is always
+    # shown in Data Coverage.
+    image_max_events: int = 100000
+    image_max_rows: int = 20000
+
     class Config:
         env_file = ".env"
 

@@ -1,0 +1,99 @@
+# How strong is the evidence behind a finding?
+#
+# The tier is arithmetic over the KINDS of evidence that show the same thing. It
+# never depends on the finding's wording or on a language model's opinion.
+#
+#   CONFIRMED   independent kinds of evidence agree, or a record that can exist only
+#               if it happened (log-cleared event, decoded implant configuration)
+#   LIKELY      one kind of evidence that can prove the claim on its own
+#   SUSPECTED   only evidence that hints at it, or a rule/pattern match
+#   UNCONFIRMED contradicted by the adversarial review (adversarial_review.py)
+#
+# The tier says how well the stated ACT is proven (it ran, it existed, it was
+# logged), NOT whether the act was malicious. Severity stays separate: a CRITICAL
+# finding can be SUSPECTED, and that is exactly what an analyst needs to know.
+
+# Evidence class by artifact name. First match wins, so specific goes first.
+artifacts:
+  - {match: [cobaltstrike_config], class: implant_config}
+  - {match: [yara], class: yara}
+  - {match: [mplog], class: antivirus}
+  - {match: [device_install], class: device_install}
+  - {match: [evtx, eventlog, sysmon], class: event}      # refined by event id below
+  - {match: [bam_dam, _bam], class: bam}
+  - {match: [userassist], class: userassist}
+  - {match: [shimcache, appcompatcache], class: shimcache}
+  - {match: [amcache], class: amcache}
+  - {match: [prefetch], class: prefetch}
+  - {match: [srum], class: srum}
+  - {match: [usnjrnl, _usn, usn_], class: usn_journal}
+  - {match: [mft], class: mft}
+  - {match: [shellbag], class: shellbags}
+  - {match: [jumplist, jump_list], class: jump_lists}
+  - {match: [lnk, shortcut], class: lnk}
+  - {match: [recycle], class: recycle_bin}
+  - {match: [pslist, pstree, process], class: process_listing}
+  - {match: [dns], class: dns}
+  - {match: [netstat, network_connections, listening_ports], class: network_connection}
+  - {match: [scheduledtask, scheduled_task, tasks], class: scheduled_task}
+  - {match: [service], class: service}
+  - {match: [registry, autorun, startup, runkey], class: registry}
+  - {match: [searchglobs, recently_modified, collected_files, recent_files], class: file_listing}
+
+# Evidence class of a Windows event, by log and event id.
+events:
+  sysmon:
+    process_event: [1]
+    network_event: [3, 22]
+    persistence_event: [12, 13, 14, 19, 20, 21]
+  any:
+    process_event: [4688]
+    logon_event: [4624, 4625, 4648, 4672, 4776, 4778, 4779, 1149]
+    persistence_event: [4697, 4698, 7045, 106, 140, 141]
+    log_cleared: [1102, 104]
+    antivirus: [1006, 1015, 1116, 1117]
+
+groups:
+  # Only what the OS writes BECAUSE a program ran. Shimcache and Amcache are
+  # deliberately not here: they show that a file existed. The *_weak groups are
+  # not used by any rule; they document what must not count as strong.
+  execution_strong: [prefetch, userassist, bam, process_listing, process_event, srum]
+  execution_weak: [amcache, shimcache, lnk, jump_lists, mft, usn_journal, file_listing, registry]
+  presence_strong: [mft, file_listing, amcache, shimcache, yara, process_listing, process_event, prefetch, bam, userassist, implant_config, recycle_bin]
+  presence_weak: [usn_journal, lnk, jump_lists, registry, service, scheduled_task, shellbags]
+  content: [yara, antivirus, known_bad_hash, implant_config]
+  persistence: [registry, service, scheduled_task, persistence_event]
+  network: [network_connection, network_event, dns, srum]
+  program: [process_listing, process_event, prefetch, bam, userassist]
+  event_any: [event, process_event, network_event, logon_event, persistence_event, log_cleared, antivirus]
+
+# Per act: each tier has alternatives; every line of one alternative must hold.
+# {group: g, min: n} = at least n DIFFERENT classes of group g.
+acts:
+  execution:
+    CONFIRMED: [[{group: execution_strong, min: 2}]]
+    LIKELY: [[{group: execution_strong, min: 1}]]
+  presence:
+    CONFIRMED: [[{group: presence_strong, min: 2}]]
+    LIKELY: [[{group: presence_strong, min: 1}]]
+  malicious_content:
+    CONFIRMED: [[{class: implant_config}], [{group: content, min: 2}]]
+    LIKELY: [[{group: content, min: 1}]]
+  persistence:
+    CONFIRMED: [[{group: persistence, min: 2}], [{group: persistence, min: 1}, {group: program, min: 1}]]
+    LIKELY: [[{group: persistence, min: 1}]]
+  network:
+    CONFIRMED: [[{group: network, min: 2}], [{group: network, min: 1}, {group: program, min: 1}]]
+    LIKELY: [[{group: network, min: 1}]]
+  log_cleared:
+    CONFIRMED: [[{class: log_cleared}]]      # the event exists only if it happened
+    LIKELY: [[{group: event_any, min: 1}]]
+  logged_event:
+    CONFIRMED: [[{group: event_any, min: 2}]]
+    LIKELY: [[{group: event_any, min: 1}]]
+  device:
+    CONFIRMED: [[{class: device_install}, {class: registry}]]
+    LIKELY: [[{class: device_install}]]
+  # A rule or statistical match. A lead, so never CONFIRMED by itself.
+  pattern:
+    LIKELY: [[{group: ANY, min: 2}]]

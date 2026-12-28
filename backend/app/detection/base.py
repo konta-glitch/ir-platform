@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 # It's stamped into every analysis so a report makes clear which engine
 # produced it — and stale incidents (analyzed by an older build, then
 # re-viewed) are obvious instead of looking like a current result.
-ENGINE_VERSION = "2026.06.19-modular-detection"
+ENGINE_VERSION = "2026.12.28-evidence-gates"
 
 
 # ══════════════════════════════════════════════════
@@ -202,6 +202,12 @@ def register_additional_pass(keywords: list[str], detector_fn: Callable) -> None
 ADDITIONAL_PASSES: list[tuple[list[str], Callable]] = []
 
 
+def location_of(desc: str) -> str:
+    """"Running from Temp" → "Temp". For artifacts that show a file was there
+    but not that it ran."""
+    return re.sub(r"^(?:Running|Executed)(?: directly)? from ", "", desc)
+
+
 # ══════════════════════════════════════════════════
 # DetectionEngine core
 # ══════════════════════════════════════════════════
@@ -320,14 +326,8 @@ class DetectionEngine:
         from app.detection.types import severity_sort_key
         self.findings.sort(key=lambda f: (severity_sort_key(f["severity"]), -f.get("score", 0)))
 
-        coverage = {
-            "artifacts_scanned": len(artifacts),
-            "total_rows_scanned": total_all if total_all != 1 else sum(len(v) for _, v in artifacts),
-            "per_artifact": [
-                {"artifact": k, "rows_scanned": len(v), "fully_scanned": True}
-                for k, v in sorted(artifacts, key=lambda x: -len(x[1]))
-            ],
-        }
+        from app.coverage import build_coverage
+        coverage = build_coverage(data)
 
         return {
             "findings": self.findings,

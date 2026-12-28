@@ -28,6 +28,9 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+# Timeline events kept for the investigation agent (about 3 MB at the limit).
+MAX_TIMELINE_EVENTS = 20_000
+
 
 # Known-good system binaries that run from System32 — suppress as noise
 # UNLESS they show suspicious args (handled separately by detection engine).
@@ -539,7 +542,9 @@ class CorrelationEngine:
             "timeline": [
                 {"time": e["timestamp_str"], "artifact": e["artifact"],
                  "description": e["description"]}
-                for e in events[:500]
+                # The report shows the first 200; the agent searches all of these.
+                # `timeline_event_count` says how many there were in total.
+                for e in events[:MAX_TIMELINE_EVENTS]
             ],
             "timeline_clusters": clusters,
             "timeline_event_count": len(events),
@@ -598,7 +603,7 @@ class CorrelationEngine:
             return f"Registry: {key_path[-50:]}" if key_path else "Registry change"
         if "shimcache" in a or "appcompatcache" in a:
             path = _get(row, ["path", "Path"])
-            return f"Shimcache exec: {path.split(chr(92))[-1][:40]}" if path else "Shimcache entry"
+            return f"Shimcache: {path.split(chr(92))[-1][:40]}" if path else "Shimcache entry"
         if "userassist" in a:
             path = _get(row, ["path", "Path"])
             return f"GUI launch: {path.split(chr(92))[-1][:40]}" if path else "UserAssist entry"
@@ -1056,7 +1061,7 @@ def apply_allowlist(findings: list[dict]) -> tuple[list[dict], int]:
         )
 
         if is_allowlisted and not has_suspicious_args and f.get("category") in (
-            "suspicious_file", "process_anomaly", "execution"
+            "suspicious_file", "process_anomaly", "execution", "program_presence"
         ):
             suppressed += 1
             continue

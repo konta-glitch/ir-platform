@@ -100,6 +100,7 @@ class LMStudioClient:
         max_tokens: int = 16000,
         timeout: float = 300.0,
         tools: list[dict] | None = None,
+        allow_truncation: bool = True,
     ) -> str:
         """
         Send a chat completion request to LM Studio.
@@ -109,6 +110,9 @@ class LMStudioClient:
 
         If `tools` is provided, returns the full message dict (so callers can
         read tool_calls); otherwise returns the response text as before.
+
+        With allow_truncation=False a prompt that does not fit raises instead of
+        being shortened — for callers that must know the model saw all of it.
         """
         await self._detect_api()
         active_messages = messages
@@ -204,7 +208,8 @@ class LMStudioClient:
                         attempt += 1
                         continue
 
-                    if context_related and attempt < len(shrink_schedule) - 1:
+                    if (context_related and allow_truncation
+                            and attempt < len(shrink_schedule) - 1):
                         attempt += 1
                         current_shrink = shrink_schedule[attempt]
                         logger.warning(

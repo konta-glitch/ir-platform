@@ -124,6 +124,17 @@ Return ONLY a JSON object:
 }"""
 
 
+def _strength(finding: dict) -> str:
+    """Evidence tier and review outcome, for the narrative prompt."""
+    if not finding.get("tier"):
+        return ""
+    text = f"[strength: {finding['tier']}]"
+    review = finding.get("review") or {}
+    if review.get("verdict") in ("CONTRADICTED", "UNVERIFIABLE"):
+        text += f" [second examiner: {review['verdict']} — {review.get('reason', '')[:200]}]"
+    return text
+
+
 class LocalAnalyzer:
     """Primary IR analysis engine running on LM Studio."""
 
@@ -308,7 +319,7 @@ class LocalAnalyzer:
             finding_lines.append(
                 f"[{f['id']}] {f['severity'].upper()} {f['title']} "
                 f"(MITRE {f.get('mitre', 'N/A')}) — {f['description'][:150]} "
-                f"[evidence: {locator}]"
+                f"[evidence: {locator}] {_strength(f)}"
             )
         findings_text = "\n".join(finding_lines)
         chains_text = "\n".join(f"- {c}" for c in attack_chains) or "None detected"
@@ -365,7 +376,11 @@ Critical guidance to avoid false positives:
   binary in a suspicious path can be just as significant as a "high" severity one-off
   command, because persistence is how an attacker survives a reboot. Don't let the
   severity label alone determine how much attention a finding gets in your narrative.
-- Reference finding IDs in brackets. Technical but readable. Output ONLY valid JSON."""
+- EVIDENCE STRENGTH is computed from independent sources, not guessed. CONFIRMED may be
+  stated as fact. LIKELY needs "likely". SUSPECTED and UNCONFIRMED must be worded as
+  open questions, never as what happened — whatever their severity.
+- Reference finding IDs in brackets. Technical but readable. Output ONLY valid JSON.
+- Use only finding IDs from the list below. They are checked."""
 
         # Reasoning models otherwise spend the whole token budget "thinking"
         # and never emit the JSON. For the narrative pass (formatting, not deep
@@ -445,6 +460,8 @@ isolated low-confidence hits, and calibrate your confidence to the actual eviden
             "- If the partials disagree or evidence is thin, say so rather than "
             "inventing a clean story.\n"
             "- Do NOT introduce findings or facts not present in the inputs.\n"
+            "- Keep the certainty of the inputs: do not turn 'likely' or 'suspected' "
+            "into fact.\n"
             "- Output ONLY the narrative prose. No JSON, no headings, no preamble."
         )
         if get_settings().narrative_disable_thinking:

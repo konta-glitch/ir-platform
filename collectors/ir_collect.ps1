@@ -743,6 +743,24 @@ if (-not $Quick) {
 }
 
 # ═══════════════════════════════════════════
+# Device installation log (USB history, BadUSB)
+# ═══════════════════════════════════════════
+#
+# Copied as is: the backend turns it into an inventory of every device ever
+# installed. Includes the rotated copies (setupapi.dev.20240101_120000.log).
+
+Get-ChildItem "$env:SystemRoot\INF" -Filter "setupapi.dev*.log" -ErrorAction SilentlyContinue |
+    ForEach-Object {
+        try {
+            Copy-Item $_.FullName -Destination (Join-Path $OutputDir $_.Name) -Force -ErrorAction Stop
+            Write-Host "  [*] Copied device log: $($_.Name)" -ForegroundColor Gray
+        }
+        catch {
+            Write-Host "  [!] Could not copy $($_.Name): $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+
+# ═══════════════════════════════════════════
 # File content capture (for YARA)
 # ═══════════════════════════════════════════
 #

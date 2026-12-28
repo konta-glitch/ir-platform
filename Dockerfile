@@ -7,6 +7,7 @@ COPY backend/app ./app
 COPY backend/yara_rules ./yara_rules
 COPY backend/entrypoint.sh ./entrypoint.sh
 COPY collectors ./collectors
+COPY scripts/accuracy.py ./scripts/accuracy.py
 RUN chmod +x ./entrypoint.sh
 EXPOSE 8080
 CMD ["./entrypoint.sh"]

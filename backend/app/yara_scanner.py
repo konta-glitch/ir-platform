@@ -80,6 +80,19 @@ SCANNABLE_EXTENSIONS = {
 }
 
 
+def is_scannable(filename: str, size: int) -> bool:
+    """Is the content of this file worth reading (extension + size + allowlist)?"""
+    if size <= 0 or size > MAX_SCAN_SIZE:
+        return False
+    # Skip known security-software install paths — their binaries
+    # legitimately contain malware-pattern strings (see allowlist
+    # comment) and produce only false positives.
+    fl = filename.lower()
+    if any(frag in fl for frag in SECURITY_SOFTWARE_PATH_ALLOWLIST):
+        return False
+    return Path(filename).suffix.lower() in SCANNABLE_EXTENSIONS
+
+
 class YaraScanner:
     """Compiles YARA rules once and scans file content against them."""
 
@@ -157,19 +170,8 @@ class YaraScanner:
         return self.rules is not None
 
     def should_scan(self, filename: str, size: int) -> bool:
-        """Decide whether a file is worth scanning (extension + size + allowlist)."""
-        if not self.available:
-            return False
-        if size <= 0 or size > MAX_SCAN_SIZE:
-            return False
-        # Skip known security-software install paths — their binaries
-        # legitimately contain malware-pattern strings (see allowlist
-        # comment) and produce only false positives.
-        fl = filename.lower()
-        if any(frag in fl for frag in SECURITY_SOFTWARE_PATH_ALLOWLIST):
-            return False
-        ext = Path(filename).suffix.lower()
-        return ext in SCANNABLE_EXTENSIONS
+        """Decide whether a file is worth scanning with YARA."""
+        return self.available and is_scannable(filename, size)
 
     def scan_bytes(self, data: bytes, filename: str = "") -> list[dict]:
         """

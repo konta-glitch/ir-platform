@@ -9,6 +9,7 @@ Outputs:
 """
 
 from datetime import datetime
+from app.confidence_tiers import TIERS, recount
 from app.models import Incident, Severity
 from app.evidence_format import why_it_matters, evidence_fields
 
@@ -38,7 +39,7 @@ TECHNIQUE_TO_TACTIC = {
     "T1105": "Command and Control", "T1572": "Command and Control", "T1090": "Command and Control",
     "T1041": "Exfiltration", "T1048": "Exfiltration", "T1567": "Exfiltration",
     "T1486": "Impact", "T1490": "Impact", "T1489": "Impact", "T1485": "Impact",
-    "T1566": "Initial Access", "T1190": "Initial Access", "T1078": "Initial Access",
+    "T1200": "Initial Access", "T1219": "Command and Control", "T1566": "Initial Access", "T1190": "Initial Access", "T1078": "Initial Access",
     "T1560": "Collection", "T1005": "Collection", "T1114": "Collection",
 }
 
@@ -118,6 +119,9 @@ def generate_report(incident: Incident) -> dict:
     high = sum(1 for f in findings if f.get("severity") == "high")
     med = sum(1 for f in findings if f.get("severity") == "medium")
     total_occurrences = sum(f.get("occurrences", 1) for f in findings)
+    # Incidents analysed by an older engine have no tiers: say nothing about
+    # them rather than calling everything SUSPECTED.
+    tiers = recount(findings) if any(f.get("tier") for f in findings) else {}
 
     report = {
         "metadata": {
@@ -130,7 +134,8 @@ def generate_report(incident: Incident) -> dict:
             "severity": sev_label,
             "severity_description": sev_desc,
             "analyzed_by": a.analyzed_by if a else "pending",
-            "confidence": f"{a.overall_confidence:.0%}" if a else "N/A",
+            "confidence": (f"{a.overall_confidence:.0%} (the language model's own estimate)"
+                           if a else "N/A"),
             "affected_hosts": incident.affected_hosts,
             "engine_version": incident.raw_artifacts.get("engine_version", "unknown"),
             "analyzed_at": incident.raw_artifacts.get("analyzed_at", "unknown"),
@@ -148,9 +153,16 @@ def generate_report(incident: Incident) -> dict:
                 "mitre_techniques": mitre_coverage["total_techniques"],
                 "attack_chains": len(incident.raw_artifacts.get("detection_summary", {}).get("attack_chains", [])),
             },
+            "evidence_tiers": tiers,
             "bottom_line": _bottom_line(incident.severity, crit, high,
-                                        incident.raw_artifacts.get("detection_summary", {})),
+                                        incident.raw_artifacts.get("detection_summary", {}),
+                                        findings if tiers else None,
+                                        incident.raw_artifacts.get("coverage", {})),
         },
+        "evidence_integrity": _integrity(incident.evidence_integrity),
+        "review_summary": incident.raw_artifacts.get("review_summary", {}),
+        "ungrounded_llm_output": incident.raw_artifacts.get("ungrounded_llm_output", []),
+        "cloud_blocked": e.blocked_reason if e else "",
         "mitre_coverage": mitre_coverage,
         "anonymization": {
             "total_redacted": len(incident.anonymization_mappings),
@@ -274,16 +286,48 @@ def generate_markdown(incident: Incident) -> str:
         if occ != uniq:
             lines.append(f"| Total occurrences | {occ} |")
         lines.append(f"| Critical / High / Medium | {km.get('critical', 0)} / {km.get('high', 0)} / {km.get('medium', 0)} |")
+        if es.get("evidence_tiers"):
+            lines.append("| " + " / ".join(t.capitalize() for t in TIERS) + " | "
+                         + " / ".join(str(es["evidence_tiers"].get(t, 0)) for t in TIERS) + " |")
         lines.append(f"| Indicators of compromise | {km.get('iocs', 0)} |")
         lines.append(f"| MITRE tactics observed | {km.get('mitre_tactics', 0)} |")
         lines.append(f"| MITRE techniques observed | {km.get('mitre_techniques', 0)} |")
         lines.append(f"| Attack chains identified | {km.get('attack_chains', 0)} |")
         lines.append("")
+    if es.get("evidence_tiers"):
+        lines += ["*Evidence strength:* " + TIER_LEGEND, ""]
     lines.append(es["summary"])
     if es.get("confidence_explanation"):
         lines.append("")
         lines.append(f"*{es['confidence_explanation']}*")
     lines.append("")
+
+    # Evidence integrity
+    integ = r.get("evidence_integrity") or {}
+    if integ:
+        lines += ["---", "## Evidence Integrity", "",
+                  f"- **Evidence:** {integ['original_name']} ({integ['size_bytes']:,} bytes"
+                  + (f", {integ['file_count']} files" if integ.get("file_count") else "") + ")",
+                  f"- **SHA-256:** `{integ['sha256']}`"
+                  + (" (over the list of file hashes)" if integ.get("file_count") else "")]
+        if integ.get("md5"):
+            lines.append(f"- **MD5:** `{integ['md5']}`")
+        lines += [f"- **Received:** {integ['received_at']} ({integ['source']})",
+                  "- **Original kept:** " + ("yes" if integ.get("retained") else
+                                             "no — only the hash was recorded"), ""]
+
+    # Adversarial review
+    rev = r.get("review_summary") or {}
+    if rev.get("eligible"):
+        lines += ["---", "## Adversarial Review", "",
+                  "A second pass of the language model tried to refute the most serious "
+                  "findings. It can lower the evidence strength of a finding but never "
+                  "raise it or remove the finding.", "",
+                  f"- Reviewed: {rev['reviewed']} of {rev['eligible']}",
+                  f"- Supported: {rev['supported']}",
+                  f"- Contradicted by the evidence: {rev['contradicted']}",
+                  f"- Not verifiable from the evidence: {rev['unverifiable']}",
+                  f"- Not reviewed: {rev['not_reviewed']}", ""]
 
     # Attack Narrative (LLM-generated)
     narr = r.get("attack_narrative", {})
@@ -293,6 +337,10 @@ def generate_markdown(incident: Incident) -> str:
         lines.append("")
         lines.append(narr["attack_narrative"])
         lines.append("")
+        if narr.get("invented_ids"):
+            lines += [f"> **Check this section:** the language model referred to findings that "
+                      f"do not exist ({', '.join(narr['invented_ids'])}). They were removed "
+                      f"or marked.", ""]
         if narr.get("threat_assessment"):
             lines.append("**Threat assessment:** " + narr["threat_assessment"])
             lines.append("")
@@ -333,6 +381,8 @@ def generate_markdown(incident: Incident) -> str:
             for cat, count in sorted(r["anonymization"]["by_category"].items(),
                                       key=lambda x: -x[1]):
                 lines.append(f"- {cat}: {count}")
+    elif r.get("cloud_blocked"):
+        lines.append(f"**Nothing was sent to the cloud.** {r['cloud_blocked']}")
     else:
         lines.append("No data was sent to the cloud — analysis ran entirely "
                      "on-device, so no anonymization was needed.")
@@ -453,6 +503,7 @@ def generate_markdown(incident: Incident) -> str:
                 occ_str = f" — seen {occ}× across the dataset" if occ > 1 else ""
                 lines.append(f"#### [{f['id']}] {f['title']}{occ_str}")
                 lines.append(f"- **Category:** {f['category']}")
+                lines.extend(_strength_lines(f))
                 lines.append(f"- **MITRE:** {f.get('mitre', 'N/A')}")
                 lines.append(f"- **Why it matters:** {why_it_matters(f)}")
                 lines.append(f"- **Description:** {f['description']}")
@@ -485,19 +536,22 @@ def generate_markdown(incident: Incident) -> str:
         lines.append("## Data Coverage")
         lines.append("")
         if cov:
-            lines.append(f"**Forensic completeness:** every row was examined by the "
-                        f"detection engine — no sampling, no caps. "
-                        f"**{cov.get('total_rows_scanned', 0):,} rows** across "
-                        f"**{cov.get('artifacts_scanned', 0)} artifacts** scanned at 100%.")
+            lines.append(coverage_sentence(cov))
             lines.append("")
-            lines.append("| Artifact | Rows scanned | Fully scanned |")
-            lines.append("|----------|-------------:|:-------------:|")
+            if cov.get("not_scanned"):
+                lines.append("**Not examined:**")
+                lines.append("")
+                for a in cov["not_scanned"]:
+                    lines.append(f"- {a['artifact']}: {a['reason']}")
+                lines.append("")
+            lines.append("| Artifact | Rows scanned | Complete |")
+            lines.append("|----------|-------------:|:---------|")
             for a in cov.get("per_artifact", []):
-                check = "✓" if a.get("fully_scanned") else "✗"
+                check = "✓" if a.get("fully_scanned") else f"✗ {a.get('reason', '')}"
                 lines.append(f"| {a['artifact']} | {a['rows_scanned']:,} | {check} |")
             lines.append("")
         elif det_stats:
-            lines.append("Rows analyzed per artifact (entire dataset, not sampled):")
+            lines.append("Rows analyzed per artifact:")
             lines.append("")
             for key, val in sorted(det_stats.items()):
                 if key.endswith("_total_rows"):
@@ -574,19 +628,95 @@ def _count_by_category(mappings) -> dict:
     return counts
 
 
-def _bottom_line(severity, crit: int, high: int, detection_summary: dict) -> str:
-    """One-paragraph plain-language verdict for management."""
+TIER_LEGEND = (
+    "CONFIRMED = independent kinds of evidence agree, or the record can exist only if it "
+    "happened; LIKELY = one source that can prove it; "
+    "SUSPECTED = a lead that still has to be checked; UNCONFIRMED = the review found evidence "
+    "against it. This is about whether it happened, not whether it was malicious."
+)
+
+
+def _integrity(record: dict) -> dict:
+    """The intake record without the per-file list, which can be thousands long."""
+    return {k: v for k, v in (record or {}).items() if k not in ("files", "path")}
+
+
+def coverage_sentence(cov: dict) -> str:
+    """What was examined, claiming completeness only when it is true."""
+    base = (f"**{cov.get('total_rows_scanned', 0):,} rows** across "
+            f"**{cov.get('artifacts_scanned', 0)} artifacts** were examined.")
+    if "complete" not in cov:
+        return base + (" This incident was analysed by an older engine that did not record "
+                       "skipped data, so completeness is unknown.")
+    if cov["complete"]:
+        return base + " Nothing in the collection was skipped or shortened."
+    partial, missing = cov.get("artifacts_partial", 0), len(cov.get("not_scanned", []))
+    return base + (f" **Not complete:** {partial} artifact(s) were only partly read and "
+                   f"{missing} item(s) were not examined. For those, the absence of a "
+                   f"finding proves nothing.")
+
+
+def _strength_lines(f: dict) -> list[str]:
+    """Evidence tier, its basis, its limits and the review, for Markdown."""
+    if not f.get("tier"):
+        return []
+    et = f.get("evidence_tier") or {}
+    out = [f"- **Evidence strength:** {f['tier']} that {et.get('claim', 'it happened')}"
+           + (f" (sources: {', '.join(c.replace('_', ' ') for c in et['classes'])})"
+              if et.get("classes") else "")]
+    if et.get("lowered_from"):
+        out.append(f"  - Lowered from {et['lowered_from']}: {et.get('lowered_because', '')}")
+    for place in et.get("corroborated_by", [])[:3]:
+        out.append(f"  - Also in: `{place['artifact']}` (row {place['row_index']})")
+    note = f.get("forensic_note") or {}
+    if note.get("does_not_prove"):
+        out.append(f"- **{note['artifact']} does not prove:** {'; '.join(note['does_not_prove'])}")
+    if note.get("check_next") and f["tier"] != "CONFIRMED":
+        out.append(f"- **To strengthen, check:** {', '.join(note['check_next'])}")
+    review = f.get("review") or {}
+    if review.get("status") == "reviewed":
+        out.append(f"- **Adversarial review:** {review['verdict']} — {review.get('reason', '')}")
+        if review.get("quote"):
+            out.append(f"  - Evidence against: `{review['quote']}`")
+        if review.get("innocent_explanation"):
+            out.append(f"  - Best innocent explanation: {review['innocent_explanation']}")
+    elif review:
+        out.append(f"- **Adversarial review:** not done — {review.get('reason', '')}")
+    return out
+
+
+def _bottom_line(severity, crit: int, high: int, detection_summary: dict,
+                 findings: list | None = None, coverage: dict | None = None) -> str:
+    """One-paragraph plain-language verdict for management.
+
+    `findings` (with tiers) decides how firmly it may be put; None = unknown."""
     chains = detection_summary.get("attack_chains", [])
 
-    if crit > 0:
+    def proven(level: str) -> int:
+        return sum(1 for f in findings or [] if f.get("severity") == level
+                   and f.get("tier") in ("CONFIRMED", "LIKELY"))
+
+    if crit > 0 and findings is not None and proven("critical") == 0:
+        verdict = (f"This host shows {crit} critical and {high} high-severity leads, but "
+                   f"none of the critical ones is proven yet. Verify them urgently; "
+                   f"consider isolating the host in the meantime.")
+    elif crit > 0:
         verdict = (f"This host shows {crit} critical and {high} high-severity indicators "
                    f"of active compromise. Immediate containment is recommended.")
+        if findings is not None:
+            verdict += f" {proven('critical')} of the critical ones are confirmed or likely."
     elif high >= 3:
         verdict = (f"This host shows {high} high-severity indicators consistent with "
                    f"malicious activity. Prompt investigation is advised.")
+        if findings is not None:
+            verdict += f" {proven('high')} of them are confirmed or likely."
     elif high > 0:
         verdict = (f"This host shows {high} high-severity finding(s) that warrant review, "
                    f"though they may be benign administrative activity.")
+    elif coverage and coverage.get("complete") is False:
+        verdict = ("No high-severity indicators were detected in the data that was examined, "
+                   "but part of the collection was not. The host cannot be called clean — "
+                   "see Data Coverage.")
     else:
         verdict = ("No high-severity indicators were detected. The host appears clean "
                    "based on the collected artifacts, though absence of evidence is not "

@@ -55,6 +55,15 @@ backend/app/
 │   ├── clustering.py       #   group findings into one entity
 │   └── generic.py          #   fallback for unrecognized artifacts
 │
+├── confidence_tiers.py     # How well each finding is proven (CONFIRMED … SUSPECTED)
+├── adversarial_review.py   # Second LLM pass that tries to refute serious findings
+├── finding_gates.py        # Checks in code on what the LLM claims
+├── forensic_knowledge.py   # What each artifact proves (sheets in knowledge/)
+├── evidence_store.py       # Hashing, read-only storage, verification of evidence
+├── coverage.py             # What was and was not examined
+├── row_store.py            # All parsed rows, searchable by the agent
+├── accuracy.py             # Scoring against known answers (docs/ACCURACY.md)
+├── vendor/                 # Third-party modules from TRUDI (MIT)
 ├── sigma_engine.py         # Sigma rule evaluation
 ├── yara_scanner.py         # YARA compilation + scanning
 ├── correlation_engine.py   # Timeline, process trees, frequency analysis
@@ -135,7 +144,14 @@ Diagnostics: `./scripts/diagnose.sh` (general) and
   call. `base.py`'s dispatch loop never changes as detectors are added.
 - **Unified `Artifact` model** — every parser emits the same normalized shape,
   so correlation and Sigma evaluation don't special-case data sources.
-- **Cloud-boundary anonymization only** — see the note at the top.
+- **Cloud-boundary anonymization only** — see the note at the top. If the local
+  LLM cannot finish the anonymization, nothing is sent.
+- **Severity is not proof** — severity says how bad it would be; the evidence
+  tier says how well it is proven, counted from independent kinds of evidence.
+- **The model proposes, code disposes** — ids, IOCs and verdicts from the LLM are
+  checked before they are shown. A prompt is never the only safeguard.
+- **No silent gaps** — a parser that skips or shortens anything calls
+  `note_limit()`, and the report says so.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for how to add a detector, a plugin,
 or an API route.

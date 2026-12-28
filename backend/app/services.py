@@ -19,6 +19,7 @@ import copy
 import logging
 import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable
 
 from app.models import (
@@ -33,6 +34,10 @@ from app.models import (
     PipelineStats,
     Severity,
 )
+
+from app.anonymizer import AnonymizationIncomplete
+from app.config import get_settings
+from app.row_store import MemoryRowSource, SqliteRowSource, store_path, write_store
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +132,9 @@ class IncidentService:
         """
         Bump severity based on detection engine findings.
         Keeps this logic in one place instead of scattered across orchestrator.
+
+        Deliberately ignores evidence tiers: an unproven critical lead still
+        needs urgent attention. The report says how well it is proven.
         """
         if detection_result["critical_count"] > 0:
             analysis.severity = Severity.CRITICAL
@@ -142,6 +150,7 @@ class IncidentService:
     def merge_detection_findings(analysis: AnalysisResult,
                                   detection_result: dict) -> AnalysisResult:
         """Merge high-confidence engine findings into the LLM analysis."""
+        from app.confidence_tiers import TIER_CONFIDENCE
         existing_values = {ioc.value for ioc in analysis.iocs}
         mitre_seen = {t.technique_id for t in analysis.mitre_techniques}
 
@@ -155,9 +164,12 @@ class IncidentService:
                         type=finding["category"],
                         value=str(ioc_value)[:200],
                         context=f"[{finding['id']}] {finding['description'][:200]}",
-                        confidence=0.85 if finding["severity"] == "critical" else 0.7,
-                        malicious=finding["severity"] == "critical",
-                        confidence_reason=f"Detection engine: {finding['title']}",
+                        # How well it is proven, not how bad it would be.
+                        confidence=TIER_CONFIDENCE.get(finding.get("tier"), 0.4),
+                        malicious=(finding["severity"] == "critical"
+                                   and finding.get("tier") in ("CONFIRMED", "LIKELY")),
+                        confidence_reason=(f"Detection engine: {finding['title']}. Evidence: "
+                                           f"{finding.get('tier', 'SUSPECTED')}"),
                     ))
                     existing_values.add(ioc_value)
 
@@ -166,7 +178,7 @@ class IncidentService:
                         technique_id=finding["mitre"],
                         technique_name=finding["title"],
                         tactic=finding["category"],
-                        confidence=0.8,
+                        confidence=TIER_CONFIDENCE.get(finding.get("tier"), 0.4),
                         evidence=f"[{finding['id']}] {finding['description'][:200]}",
                     ))
                     mitre_seen.add(finding["mitre"])
@@ -364,9 +376,19 @@ class EscalationService:
         logger.info(f"Pass 3: escalating {len(remaining_gaps)} gaps to cloud (anonymising first)")
         escalation.sent_to_cloud = len(remaining_gaps)
 
-        anon_gaps, summary_anon, mappings = await self._anonymize_for_cloud(
-            remaining_gaps, analysis.summary
-        )
+        try:
+            anon_gaps, summary_anon, mappings = await self._anonymize_for_cloud(
+                remaining_gaps, analysis.summary
+            )
+        except AnonymizationIncomplete as exc:
+            # Never trade privacy for an answer: keep the questions, send nothing.
+            logger.warning(f"Pass 3 blocked: {exc}")
+            analysis.analyzed_by = "local"
+            escalation.sent_to_cloud = 0
+            escalation.blocked_reason = str(exc)
+            escalation.escalation_reason = f"Nothing was sent to the cloud. {exc}"
+            escalation.items = remaining_gaps
+            return analysis, escalation
         escalation.anonymization_mappings = mappings
         escalation.pii_redacted = len(mappings)
 
@@ -395,14 +417,21 @@ class EscalationService:
         combined = SEP.join(parts)
 
         anon = await self._anon.anonymize(combined)
+        if not anon.complete:
+            raise AnonymizationIncomplete(
+                "Anonymization is not complete. " + " ".join(anon.warnings))
         chunks = anon.anonymized_text.split(SEP)
+        # Falling back to the original text here would leak it.
+        if len(chunks) != len(parts):
+            raise AnonymizationIncomplete(
+                "The anonymized text could not be matched back to its questions.")
 
-        anon_summary = chunks[0] if chunks else (summary or "")
+        anon_summary = chunks[0]
         anon_gaps, idx = [], 1
         for g in gaps:
             ng = copy.copy(g)
-            ng.question = chunks[idx]     if idx < len(chunks)     else g.question
-            ng.context  = chunks[idx + 1] if idx + 1 < len(chunks) else g.context
+            ng.question = chunks[idx]
+            ng.context  = chunks[idx + 1]
             idx += 2
             anon_gaps.append(ng)
 
@@ -434,10 +463,31 @@ class AgentService:
     def __init__(self, local_analyzer, db):
         self._local     = local_analyzer
         self._db        = db
+        self._rows_dir = Path(get_settings().data_dir)
         self._data:    dict[str, dict] = {}   # incident_id → agent blob
         self._history: dict[str, list] = {}   # incident_id → chat history
 
     # ── Data lifecycle ──
+
+    async def save_rows(self, incident_id: str, structured_data: dict) -> dict:
+        """Store EVERY row for the agent. Returns what to put in the blob: {}
+        when stored, or the capped rows (labelled as such) when it failed."""
+        try:
+            await asyncio.to_thread(
+                write_store, store_path(self._rows_dir, incident_id), structured_data)
+            return {}
+        except Exception as exc:
+            logger.warning(f"Could not store agent rows for {incident_id}: {exc} — "
+                           f"falling back to capped rows")
+            return self.cap_structured_data(structured_data)
+
+    def _rows(self, incident_id: str, agent_data: dict):
+        """All rows of an incident; capped rows for incidents saved by an
+        older version."""
+        path = store_path(self._rows_dir, incident_id)
+        if not agent_data.get("structured_data") and path.exists():
+            return SqliteRowSource(path)
+        return MemoryRowSource(agent_data.get("structured_data") or {})
 
     async def save_data(self, incident_id: str, blob: dict) -> None:
         self._data[incident_id] = blob
@@ -460,6 +510,7 @@ class AgentService:
     def evict(self, incident_id: str) -> None:
         self._data.pop(incident_id, None)
         self._history.pop(incident_id, None)
+        store_path(self._rows_dir, incident_id).unlink(missing_ok=True)
 
     @staticmethod
     def cap_structured_data(structured_data: dict, max_rows: int = 5000) -> dict:
@@ -493,7 +544,7 @@ class AgentService:
             raise ValueError("Investigation data not found. Re-run the analysis.")
 
         tools = InvestigationTools(
-            agent_data["structured_data"],
+            await asyncio.to_thread(self._rows, incident.id, agent_data),
             agent_data["detection_result"],
             agent_data["correlation_result"],
         )
@@ -501,7 +552,9 @@ class AgentService:
         if question:
             case_summary += f"\n\nThe analyst specifically wants you to investigate: {question}"
 
-        agent = InvestigationAgent(self._local.chat_messages, tools)
+        agent = InvestigationAgent(
+            self._local.chat_messages, tools,
+            result_chars=get_settings().agent_result_chars)
         result = await agent.investigate(case_summary, max_steps=max_steps, progress_cb=progress_cb)
         return result
 
@@ -521,11 +574,13 @@ class AgentService:
             )
 
         tools = InvestigationTools(
-            agent_data["structured_data"],
+            await asyncio.to_thread(self._rows, incident.id, agent_data),
             agent_data["detection_result"],
             agent_data["correlation_result"],
         )
-        agent = InvestigationAgent(self._local.chat_messages, tools)
+        agent = InvestigationAgent(
+            self._local.chat_messages, tools,
+            result_chars=get_settings().agent_result_chars)
 
         history = self._history.get(incident.id)
         case_summary = "" if history else build_llm_context(agent_data["detection_result"])

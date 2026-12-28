@@ -1,0 +1,25 @@
+{
+  "case": "Example: phishing on a workstation",
+  "exhaustive": false,
+  "expected": [
+    {
+      "id": "E1",
+      "description": "Security log was cleared",
+      "match": {"mitre": ["T1070.001"], "evidence": ["1102"]},
+      "min_tier": "CONFIRMED"
+    },
+    {
+      "id": "E2",
+      "description": "invoice.pdf.exe was on the host",
+      "match": {"evidence": ["invoice.pdf.exe"]},
+      "min_tier": "LIKELY"
+    }
+  ],
+  "known_benign": [
+    {
+      "id": "B1",
+      "description": "IT deploys software with PDQ",
+      "match": {"evidence": ["pdqdeployrunner"]}
+    }
+  ]
+}

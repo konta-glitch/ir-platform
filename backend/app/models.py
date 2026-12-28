@@ -99,6 +99,10 @@ class AnonymizationResult(BaseModel):
     anonymized_text: str
     mappings:        list[AnonymizationMapping] = []
     model_used:      str = ""
+    # True only if both passes covered the whole text. The cloud boundary
+    # refuses to send anything when this is False.
+    complete:        bool = True
+    warnings:        list[str] = []
 
 
 # ── Escalation (local → cloud) ────────────────────────────────────────────────
@@ -123,6 +127,8 @@ class EscalationDecision(BaseModel):
     items:                  list[EscalationItem]         = []
     anonymization_mappings: list[AnonymizationMapping]   = []
     pii_redacted:           int  = 0
+    # Set when nothing was sent because anonymization was not complete.
+    blocked_reason:         str  = ""
 
 
 # ── Analysis ──────────────────────────────────────────────────────────────────
@@ -186,6 +192,8 @@ class Incident(BaseModel):
     escalation:             EscalationDecision | None      = None
     anonymization_mappings: list[AnonymizationMapping]     = []
     raw_artifacts:          dict[str, Any]                 = {}
+    # Hash of the evidence taken at intake (see evidence_store.py)
+    evidence_integrity:     dict[str, Any]                 = {}
     # Audit / versioning — know which engine produced the findings
     engine_version:         str            = ""
     analyzed_at:            str            = ""
