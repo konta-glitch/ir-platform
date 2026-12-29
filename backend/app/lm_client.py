@@ -395,13 +395,17 @@ class LMStudioClient:
             return False
 
     async def get_loaded_model(self) -> str | None:
-        """Return the currently loaded model ID."""
+        """The model that answers: the configured one when the server has it.
+
+        LM Studio lists every downloaded model, so the first one says nothing."""
         try:
             await self._detect_api()
             async with httpx.AsyncClient(timeout=10.0) as client:
                 resp = await client.get(self._models_url())
                 if resp.status_code == 200:
                     models = resp.json().get("data", [])
+                    if any(m.get("id") == self.settings.lm_studio_model for m in models):
+                        return self.settings.lm_studio_model
                     if models:
                         return models[0].get("id", "unknown")
         except Exception:

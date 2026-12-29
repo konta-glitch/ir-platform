@@ -249,8 +249,13 @@ def _sysmon_process_access(engine, key, idx, row):
         rights = int(access, 16)
     except ValueError:
         rights = 0x10                   # not recorded: assume it could read
-    if not rights & 0x10:
-        return                          # cannot read memory, so cannot dump it
+    ordinary = installed and source not in LOLBINS - {"msiexec.exe"}
+    can_read = bool(rights & 0x10)
+    if not can_read:
+        # Two ways round the read right: take over a handle that another program
+        # already has (0x40), or copy the process and read the copy (0x80).
+        if not rights & 0xC0 or (ordinary and not dumping and not unknown):
+            return
     if source in LSASS_ACCESS_ALLOWLIST and installed and not dumping:
         return
 
@@ -258,7 +263,7 @@ def _sysmon_process_access(engine, key, idx, row):
     only_listing = rights in (0x1410, 0x410) and not unknown
     if dumping or unknown:
         severity, score = "critical", 90
-    elif installed and source not in LOLBINS - {"msiexec.exe"}:
+    elif ordinary:
         severity, score = "low", 30
     elif only_listing:
         severity, score = "medium", 55
@@ -273,8 +278,10 @@ def _sysmon_process_access(engine, key, idx, row):
     engine._add_finding(
         "credential_access", severity,
         f"Sysmon: lsass.exe memory access by '{source}'",
-        f"'{source_path or source}' opened lsass.exe with rights to read its memory "
-        f"(Event 10, access {access}); that is how passwords are dumped. {why}",
+        f"'{source_path or source}' opened lsass.exe with rights "
+        + ("to read its memory" if can_read else
+           "to copy it or take over its open handles, which can be used to read its memory indirectly")
+        + f" (Event 10, access {access}); that is how passwords are dumped. {why}",
         key, {"row_index": idx, "name": source, "source": source, "path": source_path,
               "target": target, "granted_access": access, "call_trace": call_trace[:200]},
         score=score, mitre="T1003.001",  # LSASS Memory

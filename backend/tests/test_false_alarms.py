@@ -50,6 +50,10 @@ def test_registry(key, value, severity):
     (SYS + "svchost.exe", "0x1410", "ntdll.dll", None), ("C:\\Temp\\svchost.exe", "0x1010", "ntdll.dll", "high"),
     ("C:\\Program Files\\Dropbox\\DropboxUpdate.exe", "0x1410", "ntdll.dll", "low"),
     ("C:\\x\\tool.exe", "0x1000", "ntdll.dll", None), ("C:\\x\\tool.exe", "0x1410", "ntdll.dll", "medium"),
+    # No right to read, but a handle can be taken over (0x40) or the process copied (0x80).
+    ("C:\\Temp\\x.exe", "0x40", "ntdll.dll", "high"), ("C:\\Temp\\x.exe", "0x80", "ntdll.dll", "high"),
+    ("C:\\Temp\\x.exe", "0x10c0", "ntdll.dll", "high"), (SYS + "rundll32.exe", "0x80", "ntdll.dll", "high"),
+    ("C:\\Program Files\\A\\a.exe", "0x40", "ntdll.dll", None), (SYS + "svchost.exe", "0x40", "ntdll.dll", None),
     (SYS + "taskmgr.exe", "0x1fffff", "ntdll.dll|dbgcore.DLL", "critical"),
     (SYS + "services.exe", "0x1fffff", "dbghelp.dll", "critical"),
     (SYS + "WindowsPowerShell\\v1.0\\powershell.exe", "0x1010", "ntdll.dll|UNKNOWN(0001)", "critical")])

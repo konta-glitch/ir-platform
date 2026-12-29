@@ -107,3 +107,17 @@ async def test_schema_is_not_sent_to_a_thinking_model(monkeypatch, system, enfor
     assert ("response_format" in sent[0]) is enforced
     # A server that cannot do it is asked again without it.
     assert out == "{}" and "response_format" not in sent[-1]
+
+
+@pytest.mark.asyncio
+async def test_status_names_the_configured_model_not_the_first_listed(monkeypatch):
+    import httpx
+    from app.lm_client import LMStudioClient
+    client = LMStudioClient()
+    client._api_format = "openai"
+    listed = {"data": [{"id": "another-model"}, {"id": client.settings.lm_studio_model}]}
+
+    async def get(self, url):
+        return httpx.Response(200, json=listed)
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    assert await client.get_loaded_model() == client.settings.lm_studio_model
