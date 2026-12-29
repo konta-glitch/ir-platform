@@ -17,6 +17,8 @@ from collections import defaultdict
 from datetime import datetime
 
 from app.detection.attack_scripts import _examine
+from app.detection.base import SUSPICIOUS_CMDLINE
+from app.detection.server_rules import RULES as _SERVER_RULES
 from app.event_content import flat_text
 
 _I = re.I
@@ -34,11 +36,27 @@ _TOOLS = re.compile(
     r"gsecdump|pwdump\d?|fgdump|proc_doppel(?:64|32)?)\.exe)\b", _I)
 _SPLIT_TEXT = re.compile(r"'\s*\)?\s*\+\s*\(?\s*'")      # ('ne'+'w-'+'item')
 _SPLIT_LIMIT = 15
+# Mimikatz gives its printers and libraries these names.
+_TOOL_MARKS = re.compile(r"kiwi legit printer|gentilkiwi|mimi(?:spool|drv|lib|lsa)\b", _I)
+# A command written as a list of character codes: 91,78,101,116,46 …
+_CODES = re.compile(r"(?:\d{1,3}\s*,\s*){60,}\d{1,3}")
 _LOOPBACK = ("127.0.0.1", "::1", "::%16777216")
 _ADMIN_PIPES = {"svcctl": "service control", "atsvc": "scheduled tasks", "winreg": "the registry",
                 "samr": "the list of accounts and groups"}
 GUESSING_THRESHOLD = 5          # accounts or attempts …
 GUESSING_WINDOW = 600           # … within this many seconds
+ONE_ACCOUNT_THRESHOLD = 10      # one account: a service with an old password also fails
+RDP_CONNECTIONS = 30            # connections from one address in the same window
+# Looking around: each is ordinary, several different ones in ten minutes are not.
+_LOOKING = {name: re.compile(pattern, _I) for name, pattern in {
+    "whoami": r"\bwhoami(?:\.exe)?\b", "net user/group": r"\bnet1?(?:\.exe)?[\"']?\s+(?:user|group|localgroup|accounts)\b(?!.*/add)",
+    "net view/share": r"\bnet1?(?:\.exe)?[\"']?\s+(?:view|share|use|session)\s*$", "nltest": r"\bnltest(?:\.exe)?\b",
+    "systeminfo": r"\bsysteminfo(?:\.exe)?\b", "ipconfig /all": r"\bipconfig(?:\.exe)?[\"']?\s+/all",
+    "tasklist": r"\btasklist(?:\.exe)?\b", "query user": r"\b(?:quser|query(?:\.exe)?[\"']?\s+(?:user|session))\b",
+    "arp/route": r"\b(?:arp(?:\.exe)?[\"']?\s+-a|route(?:\.exe)?[\"']?\s+print)\b", "netstat": r"\bnetstat(?:\.exe)?\b",
+    "dsquery/adfind": r"\b(?:dsquery|adfind)(?:\.exe)?\b", "cmdkey/klist": r"\b(?:cmdkey(?:\.exe)?[\"']?\s+/list|klist)\b",
+}.items()}
+LOOKING_THRESHOLD = 4
 
 
 def _g(row: dict, *names: str) -> str:
@@ -64,6 +82,13 @@ def _tools(row):
             return
 
 
+def _tool_marks(row):
+    text = " ".join(str(v) for k, v in row.items() if isinstance(v, str) and k not in ("source_file", "_source_file"))
+    found = _TOOL_MARKS.search(text)
+    if found:
+        yield ("high", 85, "malware", "T1588.002", "Trace of mimikatz", f"The event contains '{found.group(0)}'.")
+
+
 def _process(row):
     image, parent = _g(row, "Image", "NewProcessName"), _g(row, "ParentImage", "ParentProcessName")
     command, parent_command = _g(row, "CommandLine"), _g(row, "ParentCommandLine")
@@ -83,6 +108,13 @@ def _process(row):
     if _base(image) == "werfault.exe" and re.search(r"-s\s+EventLog\b", parent_command, _I):
         yield ("medium", 55, "defense_evasion", "T1562.002", "The Event Log service crashed",
                "Windows Error Reporting was started for the Event Log service. Events may be missing after this.")
+
+
+def _file(row):
+    path, image = _g(row, "TargetFilename"), _g(row, "Image")
+    if re.search(r"\\drivers\\etc\\hosts$", path, _I):
+        yield ("medium", 52, "impact", "T1565.001", "The hosts file was changed",
+               f"'{_base(image)}' wrote '{path}'. It decides where names lead; VPN and Docker change it too.")
 
 
 def _library(row):
@@ -234,17 +266,34 @@ def _sql_command(row):
                "xp_cmdshell was called and blocked, because it is switched off.")
 
 
+def _command_of(row) -> str:
+    """Event 800: the command itself; the rest is a description of the host."""
+    parts = row.get("Data")
+    parts = parts if isinstance(parts, (list, tuple)) else [parts]
+    return "\n".join(str(p) for p in parts if p and "DetailSequence=" not in str(p))
+
+
 def _powershell(row):
     text = flat_text(row.get("ScriptBlockText") or row.get("Data") or row.get("Payload") or "").replace("\\'", "'")
     pieces = len(_SPLIT_TEXT.findall(text))
     if pieces >= _SPLIT_LIMIT:
         yield ("high", 80, "malicious_script", "T1027", "PowerShell text cut into pieces to hide it",
                f"{pieces} joined pieces of text, beginning: {text[:200]}")
-    if _g(row, "event_id", "EventID") == "800":         # 4104 is examined in attack_scripts.py
-        result = _examine(text)
+    host = re.search(r"HostApplication=(.*)", text)
+    if host and _CODES.search(host.group(1)):
+        yield ("high", 82, "malicious_script", "T1027", "PowerShell command written as character codes",
+               f"PowerShell was started with: {host.group(1)[:200]}")
+    if _g(row, "event_id", "EventID") == "800":         # 4104 is examined elsewhere
+        command = _command_of(row)
+        result = _examine(command)
         if result:
             severity, title, mitre, score = result["verdict"]
             yield (severity, score, "malicious_script", mitre, title, "The command " + "; ".join(result["does"]) + ".")
+        for pattern, what, level in SUSPICIOUS_CMDLINE:
+            if level in ("critical", "high") and re.search(pattern, command, _I):
+                yield ("medium", 55, "execution", "T1059.001", f"Suspicious PowerShell command: {what}",
+                       f"'{command.strip()[:200]}'")
+                break
 
 
 def _bits(row):
@@ -292,8 +341,7 @@ def _dcom_denied(row):
 
 # (log, rules). The log is a word of the channel; "security" must match exactly,
 # so that Microsoft-Windows-Security-SPP is not taken for the Security log.
-_RULES: dict[int, list] = defaultdict(list)
-for _log, _ids, _checks in (
+_OWN_RULES = (
         ("sysmon", (1,), (_tools, _process)), ("sysmon", (10, 11, 17), (_tools,)), ("sysmon", (3,), (_connection,)),
         ("sysmon", (7,), (_library,)), ("sysmon", (12, 13), (_registry,)),
         ("security", (4688,), (_tools, _process)), ("security", (4742,), (_account_change,)),
@@ -306,7 +354,11 @@ for _log, _ids, _checks in (
         ("application", (3001,), (_exit_monitor,)), ("application", (15281,), (_sql_command,)),
         ("powershell", (400, 600, 800, 4103, 4104), (_powershell,)), ("bits-client", (3, 59), (_bits,)),
         ("application-experience", (17,), (_control_panel,)), ("application-experience", (500,), (_login_tool_fix,)),
-        ("rdpcorets", (148,), (_rdp_channel,)), ("remoteconnectionmanager", (1149,), (_rdp_tunnel,))):
+        ("rdpcorets", (148,), (_rdp_channel,)), ("remoteconnectionmanager", (1149,), (_rdp_tunnel,)),
+        ("sysmon", (11,), (_file,)), ("security", (4674, 5142, 5143, 5145, 6416), (_tool_marks,)),
+        ("printservice", (307, 316, 808), (_tool_marks,)))
+_RULES: dict[int, list] = defaultdict(list)
+for _log, _ids, _checks in _OWN_RULES + _SERVER_RULES:
     for _id in _ids:
         _RULES[_id].append((_log, _checks))
 _EXACT = {"security", "system", "application"}
@@ -323,6 +375,35 @@ def _seconds(row: dict) -> float | None:
         return None
 
 
+def _repeated(eid: int, channel: str, row: dict) -> tuple | None:
+    """(kind, source, account or what was done) of an event that matters only in numbers."""
+    if channel == "security" and eid in (4768, 4771) and _g(row, "Status").lower() in ("0x6", "0x18"):
+        user = _g(row, "TargetUserName").lower()
+        return ("kerberos", _g(row, "IpAddress"), user) if user and not user.endswith("$") else None
+    if channel == "application" and eid == 18456:
+        client = re.search(r"CLIENT: ([^\]]+)", flat_text(row.get("Data") or ""))
+        return "SQL Server", client.group(1) if client else "unknown", ""
+    if channel == "application" and eid == 33205:
+        text = flat_text(row.get("Data") or "")
+        if "action_id:LGIF" in text:
+            client = re.search(r"CLIENT: ([^\]\n]+)|client_ip:([^\n]+)", text)
+            return "SQL Server", (client.group(1) or client.group(2)).strip() if client else "unknown", ""
+    if "openssh" in channel and eid == 4:
+        failed = re.search(r"Failed \w+ for (?:invalid user )?(\S*) from (\S+)", _g(row, "payload"))
+        return ("SSH", failed.group(2), "") if failed else None
+    if "rdpcorets" in channel and eid == 131:
+        return "RDP", re.sub(r":\d+$", "", _g(row, "ClientIP")).strip("[]"), ""
+    if eid == 4688 and channel == "security" or eid == 1 and "sysmon" in channel:
+        command = _g(row, "CommandLine")
+        for name, pattern in _LOOKING.items():
+            if pattern.search(command):
+                return "looking", _g(row, "SubjectUserName", "User"), name
+    return None
+
+
+_REPEATED_IDS = {1, 4, 131, 4688, 4768, 4771, 18456, 33205}
+
+
 def _busiest(tries: list[tuple], distinct: bool) -> list[tuple]:
     """The tries of the ten minutes with most accounts (or attempts)."""
     tries = sorted(tries, key=lambda t: t[0])
@@ -336,9 +417,44 @@ def _busiest(tries: list[tuple], distinct: bool) -> list[tuple]:
     return best
 
 
+def _report_repeated(engine, key: str, tries: dict[tuple, list]) -> None:
+    def add(severity, score, category, mitre, title, text, source, best):
+        engine._add_finding(category, severity, title, text, key,
+                            {"row_index": best[0][2], "source": source, "attempt_count": len(best)},
+                            score=score, mitre=mitre)
+
+    for (kind, source), items in tries.items():
+        best = _busiest(items, distinct=kind in ("kerberos", "looking"))
+        names = sorted({t[1] for t in best})
+        if kind == "looking":
+            if len(names) >= LOOKING_THRESHOLD:
+                add("medium", 58, "discovery", "T1087", "Many questions about the computer in a short time",
+                    f"'{source}' ran {', '.join(names)} within ten minutes. Attackers begin this way; support staff "
+                    f"and management tools can do the same.", source, best)
+        elif kind == "RDP":
+            if len(best) >= RDP_CONNECTIONS:
+                add("medium", 58, "credential_access", "T1110", f"Many Remote Desktop connections from {source}",
+                    f"{len(best)} connections within ten minutes.", source, best)
+        elif kind == "kerberos":
+            if len(names) >= GUESSING_THRESHOLD:
+                add("medium", 68, "credential_access", "T1110.003", f"One address tried many accounts: {source}",
+                    f"{len(names)} accounts failed to log on from {source} within ten minutes: "
+                    f"{', '.join(names[:15])}. One password tried on many accounts looks like this.", source, best)
+                continue
+            for user in {t[1] for t in items}:
+                mine = _busiest([t for t in items if t[1] == user], distinct=False)
+                if len(mine) >= ONE_ACCOUNT_THRESHOLD:
+                    add("medium", 60, "credential_access", "T1110.001", f"Password of '{user}' guessed from {source}",
+                        f"{len(mine)} failed Kerberos logons within ten minutes. A program with an old saved "
+                        f"password does this too.", source, mine)
+        elif len(best) >= GUESSING_THRESHOLD:
+            add("medium", 62, "credential_access", "T1110.001", f"{kind} passwords guessed from {source}",
+                f"{len(best)} failed {kind} logons from {source} within ten minutes.", source, best)
+
+
 def detect_event_rules(engine, key: str, rows: list[dict]) -> None:
-    fallback = re.sub(r"^evtx_", "", key.lower())
-    kerberos, sql = defaultdict(list), defaultdict(list)
+    fallback = re.sub(r"^evtx_", "", key.lower()).replace("%4", "/")
+    tries: dict[tuple, list] = defaultdict(list)
     for idx, row in enumerate(rows):
         if not isinstance(row, dict):
             continue
@@ -346,24 +462,15 @@ def detect_event_rules(engine, key: str, rows: list[dict]) -> None:
             eid = int(row.get("event_id") or row.get("EventID") or 0)
         except (TypeError, ValueError):
             continue
-        guessing = eid in (4768, 4771, 18456)
-        if not guessing and eid not in _RULES:
+        if eid not in _RULES and eid not in _REPEATED_IDS:
             continue
         channel = _g(row, "channel", "Channel", "LogName").lower() or fallback
-        if guessing:
-            when = _seconds(row)
-            if when is None:
-                continue
-            if eid == 18456 and channel == "application":
-                text = flat_text(row.get("Data") or "")
-                client = re.search(r"CLIENT: ([^\]]+)", text)
-                sql[client.group(1) if client else "unknown"].append((when, text[:40], idx))
-            elif eid != 18456 and channel == "security" and _g(row, "Status").lower() in ("0x6", "0x18"):
-                user = _g(row, "TargetUserName").lower()
-                if user and not user.endswith("$"):
-                    kerberos[_g(row, "IpAddress")].append((when, user, idx))
-            continue
-        for log, checks in _RULES[eid]:
+        if eid in _REPEATED_IDS:
+            found = _repeated(eid, channel, row)
+            when = _seconds(row) if found else None
+            if when is not None:
+                tries[found[:2]].append((when, found[2], idx))
+        for log, checks in _RULES.get(eid, ()):
             if not _in_log(log, channel):
                 continue
             for check in checks:
@@ -375,22 +482,4 @@ def detect_event_rules(engine, key: str, rows: list[dict]) -> None:
                     engine._add_finding(category, severity, title,
                                         f"Event {eid} at {evidence['timestamp']} — {text}",
                                         key, evidence, score=score, mitre=mitre)
-
-    for source, tries in kerberos.items():
-        best = _busiest(tries, distinct=True)
-        users = sorted({t[1] for t in best})
-        if len(users) >= GUESSING_THRESHOLD:
-            engine._add_finding(
-                "credential_access", "medium", f"One address tried many accounts: {source}",
-                f"{len(users)} accounts failed to log on from {source} within ten minutes: {', '.join(users[:15])}. "
-                f"One password tried on many accounts looks like this.",
-                key, {"row_index": best[0][2], "source": source, "attempt_count": len(best)},
-                score=68, mitre="T1110.003")
-    for source, tries in sql.items():
-        best = _busiest(tries, distinct=False)
-        if len(best) >= GUESSING_THRESHOLD:
-            engine._add_finding(
-                "credential_access", "medium", f"SQL Server passwords guessed from {source}",
-                f"{len(best)} failed SQL Server logons from {source} within ten minutes.",
-                key, {"row_index": best[0][2], "source": source, "attempt_count": len(best)},
-                score=62, mitre="T1110.001")
+    _report_repeated(engine, key, tries)

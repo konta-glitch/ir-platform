@@ -127,12 +127,13 @@ SUSPICIOUS_CMDLINE = [
     (r"ftp\s+-s:|Net\.WebClient.*UploadFile", "FTP/web upload", "high"),
     (r"nslookup.*-type=txt|dns.*exfil", "Possible DNS exfiltration", "high"),
     # Ransomware indicators
-    (r"cipher\s+\/w|sdelete", "Secure deletion (anti-recovery)", "high"),
-    (r"\.locked|\.encrypted|\.crypt|README.*DECRYPT|HOW.*DECRYPT", "Ransomware artifacts", "critical"),
+    (r"cipher\s+\/w|\bsdelete", "Secure deletion (anti-recovery)", "high"),
+    (r"\.(?:locked|encrypted|crypt)\b|README.*DECRYPT|HOW.*DECRYPT", "Ransomware artifacts", "critical"),
     (r"taskkill.*\/f.*\/im.*(sql|oracle|exchange|backup)", "Killing business services (ransomware)", "high"),
     (r"wmic.*shadowcopy.*delete|vssadmin.*delete\s+shadows", "Shadow copy deletion (ransomware)", "critical"),
     # Defense evasion
-    (r"Set-MpPreference.*(?:-Disable|\bDisabled?\b)|Add-MpPreference.*-Exclusion", "Windows Defender tampering", "high"),
+    (r"Set-MpPreference.*(?:-Disable|\bDisabled?\b|ThreatDefaultAction\w*\s+(?:6|9|Allow|NoAction))|Add-MpPreference.*-Exclusion", "Windows Defender tampering", "high"),
+    (r"Add-PrinterPort\b.*\.(?:dll|exe)\b", "Printer port that writes a program file", "high"),
     (r"netsh.*firewall.*disable|netsh advfirewall set.*state\s+off", "Firewall disabled", "high"),
     (r"Set-ExecutionPolicy.*Unrestricted|Set-ExecutionPolicy.*Bypass", "Execution policy weakened", "medium"),
     (r"attrib.*\+h|attrib.*\+s", "Hiding files (attrib)", "low"),

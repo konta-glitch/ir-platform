@@ -14,6 +14,7 @@ Package layout (one logical concern per file):
   file_anomalies.py               — file metadata anomaly detection
   generic.py                       — fallback for unrecognized artifacts
   event_rules.py                    — single telling events, by log
+  server_rules.py                   — the same for domain, CA, SQL, SSH, DNS, firewall
   behavior_correlation.py           — cross-finding attack chain detection
   risk_scoring.py                    — process/entity risk aggregation
   clustering.py                       — group findings into one entity
