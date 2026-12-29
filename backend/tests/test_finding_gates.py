@@ -137,6 +137,8 @@ SCRIPT = [{"id": "F0038", "tier": "LIKELY", "category": "malicious_script", "mit
     "The attacker stole browser passwords.",
     "The browser history was sent to Telegram.",
     "The attack is confirmed by [F0038].",
+    "It involved confirmed data exfiltration, but no finding proves that data left.",
+    "The other questions are secondary to the confirmed financial theft.",
 ])
 def test_overstated_sentences_are_found(text):
     from app.finding_gates import overclaims
@@ -150,6 +152,12 @@ def test_overstated_sentences_are_found(text):
     "Network logs would be needed to confirm exfiltration.",
     "The ScreenConnect client is confirmed [F0025].",
     "Reset all credentials on this host.",
+    "Reset the credentials used on the compromised host.",
+    "The active exfiltration setup to Telegram shows intent.",
+    "While the execution of the exfiltration script is confirmed, nothing shows its result.",
+    "The use of Telegram indicates a clear intent to steal credentials.",
+    "The attacker established persistence through ScreenConnect [F0038].",
+    "Script execution is likely, despite the lack of confirmed network exfiltration.",
 ])
 def test_careful_sentences_are_left_alone(text):
     from app.finding_gates import overclaims

@@ -76,25 +76,29 @@ def mark_unknown_ids(text: str, known: Iterable[str]) -> str:
 # ── Overstated sentences ──────────────────────────────────────────────────
 
 _SENTENCE = re.compile(r"[^\n]+?(?:[.!?](?=[\s\"')*]|$)|(?=\n|$))")
-_DATA_LEFT = r"(?:exfiltrat\w*|data theft|stolen|theft of)"
-_SURE = r"(?:confirm(?:s|ed|ing)?|(?:well[- ])?prove[ns]?|proven|definitive(?:ly)?|established|undeniabl[ey])"
+# Not "exfiltration script" or "intent to exfiltrate": those say what was planned.
+_PLAN = r"(?! (?:\w+ )?(?:scripts?|tools?|setup|attempts?|intent|capabilit\w+)\b)"
+_DATA_LEFT = (rf"(?:(?<!to )exfiltrat\w*\b{_PLAN}|(?:data|financial|credential) theft\b{_PLAN}|"
+              r"stolen|theft of)")
+_SURE = r"(?:confirm(?:s|ed|ing)?|(?:well[- ])?prove[ns]?|proven|definitive(?:ly)?|undeniabl[ey])"
 # "confirmed data exfiltration", "the exfiltration is well-proven"
 _SURE_LEFT = re.compile(rf"\b{_SURE}\b[^.;]{{0,60}}\b{_DATA_LEFT}|\b{_DATA_LEFT}\b[^.;]{{0,60}}\b{_SURE}\b", re.I)
 # "exfiltrated", "stole", "sent the data to": told as something that happened
 _DID_LEAVE = re.compile(
-    r"\b(?:exfiltrated|stole|stolen|(?:active|successful|ongoing)(?:ly)? exfiltrat\w+|"
+    r"\b(?:exfiltrated|stole|stolen|(?:active|successful|ongoing)(?:ly)? (?:\w+ )?exfiltrat\w+\b" + _PLAN + r"|"
     r"(?:sent|uploaded|transmitted|leaked)\b[^.;]{0,50}\b(?:data|history|credentials|passwords|records)|"
     r"(?:data|history|credentials|passwords|records)\b[^.;]{0,40}\b(?:was|were|been) "
     r"(?:sent|uploaded|transmitted|leaked))\b", re.I)
 _SECRETS = re.compile(r"\b(?:credentials?|passwords?|session tokens?)\b", re.I)
-_TAKEN = re.compile(rf"\b(?:{_DATA_LEFT}|steal\w*|stole|harvest\w*|compromised)\b", re.I)
+_TAKEN = re.compile(rf"\b(?:{_DATA_LEFT}|(?<!to )steal\w*|stole|(?<!to )harvest\w*\b{_PLAN}|"
+                    r"(?:credentials?|passwords?) (?:was|were|are|is|been) compromised)\b", re.I)
 _CERTAIN = re.compile(rf"\b{_SURE}\b", re.I)
 _HEDGED = re.compile(
     r"\b(?:attempt\w*|tr(?:y|ies|ied)|could|may|might|would|likely|possibl[ey]|potential\w*|"
-    r"probabl[ey]|suspected|suggest\w*|designed|intended|configured|set up|capable|able to|aim\w*|"
+    r"probabl[ey]|suspected|assum\w*|suggest\w*|designed|intended|configured|set up|capable|able to|aim\w*|"
     r"whether|if|unproven|unclear|risk)\b", re.I)
 _DENIED = re.compile(
-    r"\b(?:not|no|never|cannot|without|unconfirmed|unproven|(?:to|would|could|must|should) "
+    r"\b(?:not|no|never|cannot|without|lack(?:s|ing)?|unconfirmed|unproven|(?:to|would|could|must|should) "
     r"(?:\w+ )?(?:confirm|prove))\b|n't\b", re.I)
 _LEFT_IDS = ("T1041", "T1048", "T1567", "T1020", "T1537")
 _SECRET_IDS = ("T1003", "T1110", "T1539", "T1552", "T1555", "T1558")
@@ -120,18 +124,18 @@ def overclaims(text: str, findings: list[dict]) -> list[tuple[str, str]]:
     out = []
     for match in _SENTENCE.finditer(text or ""):
         sentence = match.group().strip()
-        if _DENIED.search(sentence):
-            continue
-        hedged = _HEDGED.search(sentence)
+        denied, hedged = _DENIED.search(sentence), _HEDGED.search(sentence)
         problems = []
-        if not left and (_SURE_LEFT.search(sentence)
-                         or (not hedged and _DID_LEAVE.search(sentence))):
+        told = _SURE_LEFT.search(sentence) or (not hedged and _DID_LEAVE.search(sentence))
+        # "Confirmed exfiltration, but no finding proves it" is still wrong: only
+        # a denial before or inside the claim takes it back.
+        if not left and told and not _DENIED.search(sentence[:told.end()]):
             problems.append("no finding proves that data left the computer")
-        if (not secrets and _SECRETS.search(sentence) and _TAKEN.search(sentence)
+        if (not denied and not secrets and _SECRETS.search(sentence) and _TAKEN.search(sentence)
                 and (not hedged or _CERTAIN.search(sentence))):
             problems.append("no finding proves that credentials were taken")
         cited = [i for i in _ID_RE.findall(sentence) if tiers.get(i)]
-        if (not problems and cited and _CERTAIN.search(sentence)
+        if (not denied and not problems and cited and _CERTAIN.search(sentence)
                 and all(tiers[i] != "CONFIRMED" for i in cited)):
             best = min((tiers[i] for i in cited if tiers[i] in TIERS), key=TIERS.index,
                        default="UNCONFIRMED")

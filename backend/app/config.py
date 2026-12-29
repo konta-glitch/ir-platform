@@ -5,7 +5,7 @@ from functools import lru_cache
 class Settings(BaseSettings):
     # LM Studio (local LLM)
     lm_studio_base_url: str = "http://host.docker.internal:1234/v1"
-    lm_studio_model: str = "qwen2.5-coder-14b-instruct-mlx"
+    lm_studio_model: str = "qwen/qwen3.6-35b-a3b"
 
     # Claude (optional, for knowledge gaps)
     anthropic_api_key: str = ""

@@ -158,6 +158,14 @@ CORRECTION_PROMPT = """You correct sentences of an incident report that claim mo
 Each sentence comes with the problem. Rewrite only what the problem names. Keep the finding
 ids in [brackets], the names and the rest of the meaning. Add no new facts.
 
+- "no finding proves that data left the computer": say the script was set up to send data
+  and that sending is not proven. Do not write "exfiltrated", "active exfiltration" or
+  "confirmed" about it. Replace those words; adding "but not proven" is not enough.
+- "no finding proves that credentials were taken": say what was targeted, for example
+  browser history. Do not write that credentials were stolen, harvested or taken.
+- "the cited evidence is only LIKELY/SUSPECTED": replace "confirmed" or "proven" with
+  "likely" or "suspected".
+
 Reply with ONLY a JSON object:
 {"corrections": [{"number": 1, "sentence": "the corrected sentence"}]}
 
