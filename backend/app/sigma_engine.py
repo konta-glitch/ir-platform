@@ -256,6 +256,13 @@ def _value_test(expected: str, modifiers):
         find = re.compile(("" if contains or ends else r"\A") + "(?:" + pattern + ")"
                           + ("" if contains or starts else r"\Z"), re.I | re.S).search
         return lambda text, norm: find(norm) is not None
+    if "\\\\" in plain:
+        # A network path (\\\\server). With one kind of slash it would also match
+        # the // of every web address, so compare it as written.
+        want = plain.lower()
+        where = (str.__contains__ if contains else str.startswith if starts
+                 else str.endswith if ends else str.__eq__)
+        return lambda text, norm: where(text.lower(), want)
     want = _norm(plain)
     if dash:
         want = _DASHES.sub("-", want)
@@ -426,6 +433,13 @@ class SigmaRule:
         "originalfilename", "targetfilename", "imageloaded",
         "scriptblocktext",
     }
+
+    def only_says_it_happened(self) -> bool:
+        """A Sysmon rule that asks for nothing but an event number: "a thread
+        was created in another process". Windows does that all day. Our own
+        Sysmon checks look at who did it to whom."""
+        return (bool(self.log_events) and set(self.log_events) == {_SYSMON}
+                and self.required_fields() <= {"channel", "eventid", "rulename"})
 
     def could_match_fields(self, row_fields: set) -> bool:
         """
@@ -717,7 +731,8 @@ class SigmaEngine:
                         if count < max_matches_per_rule:
                             findings.append({
                                 "category": "sigma_detection",
-                                "severity": sev_map.get(rule.level, "medium"),
+                                "severity": ("low" if rule.only_says_it_happened() and rule.level != "informational"
+                                             else sev_map.get(rule.level, "medium")),
                                 "title": f"Sigma: {rule.title}",
                                 "description": (rule.description or rule.title)[:300],
                                 "artifact": key,

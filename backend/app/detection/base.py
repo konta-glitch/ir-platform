@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 # It's stamped into every analysis so a report makes clear which engine
 # produced it — and stale incidents (analyzed by an older build, then
 # re-viewed) are obvious instead of looking like a current result.
-ENGINE_VERSION = "2026.12.29.3-evidence-gates"
+ENGINE_VERSION = "2026.12.29.4-evidence-gates"
 
 
 # ══════════════════════════════════════════════════
@@ -70,12 +70,12 @@ SUSPICIOUS_CMDLINE = [
     (r"mshta.*http|mshta.*javascript|mshta.*vbscript", "MSHTA remote/script", "high"),
     (r"rundll32.*javascript|rundll32.*url\.dll", "Rundll32 abuse", "high"),
     (r"vssadmin.*delete|wmic.*shadowcopy.*delete", "Shadow copy deletion", "critical"),
-    (r"wevtutil.*cl|wevtutil.*clear-log", "Event log clearing", "critical"),
+    (r"wevtutil(?:\.exe)?[\"']?\s+(?:cl|clear-log)\b", "Event log clearing", "critical"),
     (r"wbadmin.*delete", "Backup deletion", "critical"),
     (r"bcdedit.*recoveryenabled.*no|bcdedit.*bootstatuspolicy", "Boot config tampering", "high"),
-    (r"net\s+user\s+\/add|net\s+localgroup.*\/add", "Account/group manipulation", "high"),
+    (r"\bnet1?(?:\.exe)?[\"']?\s+(?:user|localgroup|group)\s.*\/add\b", "Account/group manipulation", "high"),
     (r"schtasks.*\/create", "Scheduled task creation", "medium"),
-    (r"reg\s+add.*\\Run|reg\s+add.*CurrentVersion\\Run", "Registry run key addition", "high"),
+    (r"\breg(?:\.exe)?[\"']?\s+add.*\\CurrentVersion\\(?:Policies\\Explorer\\)?Run", "Registry run key addition", "high"),
     (r"-ExecutionPolicy\s+Bypass.*-File.*\\(Temp|AppData|ProgramData)", "Script from suspicious path", "high"),
     (r"\\\\.*\\(C\$|ADMIN\$|IPC\$)", "Admin share access", "medium"),
     # Credential access
@@ -99,22 +99,26 @@ SUSPICIOUS_CMDLINE = [
      "Browser master key (DPAPI) theft — cookie decryption", "critical"),
     (r"(token|cookie|credential)s?\.(txt|json|sqlite|db).*(upload|exfil|post)|"
      r"grab.*(cookie|password|token)", "Credential/cookie exfiltration", "critical"),
-    (r"\\Microsoft\\Edge\\User Data|\\BraveSoftware\\.*\\User Data|"
-     r"\\Mozilla\\Firefox\\Profiles.*\.(sqlite|db)", "Browser profile credential access", "high"),
+    # A browser that opens its own profile is not theft: skip when the program
+    # itself (the text starts with it) is an installed browser.
+    (r"^(?![\"']?[a-z]:\\(?:program files(?: \(x86\))?|users\\[^\\]+\\appdata\\local)\\"
+     r"(?:microsoft\\edge|bravesoftware|mozilla firefox))(?s:.*)"
+     r"(?:\\Microsoft\\Edge\\User Data|\\BraveSoftware\\.*\\User Data|"
+     r"\\Mozilla\\Firefox\\Profiles.*\.(sqlite|db))", "Browser profile credential access", "high"),
     # Lateral movement
     (r"psexec|paexec|csexec", "PsExec lateral movement", "high"),
     (r"wmic.*\/node:|wmic.*process call create", "WMIC remote execution", "high"),
     (r"Invoke-Command.*-ComputerName|Enter-PSSession", "PowerShell remoting", "medium"),
-    (r"sc\s+\\\\|sc.exe\s+\\\\", "Remote service creation", "high"),
-    (r"at\s+\\\\|schtasks.*\/s\s+", "Remote scheduled task", "high"),
+    (r"\bsc(?:\.exe)?[\"']?\s+\\\\", "Remote service creation", "high"),
+    (r"\bat(?:\.exe)?[\"']?\s+\\\\|schtasks.*\/s\s+", "Remote scheduled task", "high"),
     (r"wmiexec|smbexec|atexec|dcomexec", "Impacket lateral tool", "critical"),
     # Remote-access / RMM tooling — a leading vector for account takeover and
     # persistent remote control. Often abused (or attacker-installed) to keep
     # access. Medium by default because some are legitimately deployed; the
     # path (temp/programdata) and rarity raise the real signal.
     (r"anydesk|teamviewer|screenconnect|connectwise|splashtop|gotoassist|"
-     r"logmein|remotepc|ammyy|ultraviewer|atera|syncro|datto\s?rmm|"
-     r"kaseya|n-?able|pulseway|jwrapper|simplehelp|\\(?:simpleservice|elev_win)\.exe|netlock.*rmm|action1|"
+     r"logmein|remotepc|ammyy|ultraviewer|\batera|\bsyncro|datto\s?rmm|"
+     r"kaseya|\bn-?able\b|pulseway|jwrapper|simplehelp|\\(?:simpleservice|elev_win)\.exe|netlock.*rmm|action1|"
      r"dwagent|dwservice|rustdesk|meshagent|mesh\s?central|tacticalrmm|"
      r"_rmm_|\\rmm\\|rmm_agent|rmm_v\d", "Remote access / RMM tool present", "medium"),
     # Exfiltration / staging
@@ -128,7 +132,7 @@ SUSPICIOUS_CMDLINE = [
     (r"taskkill.*\/f.*\/im.*(sql|oracle|exchange|backup)", "Killing business services (ransomware)", "high"),
     (r"wmic.*shadowcopy.*delete|vssadmin.*delete\s+shadows", "Shadow copy deletion (ransomware)", "critical"),
     # Defense evasion
-    (r"Set-MpPreference.*-Disable|Add-MpPreference.*-Exclusion", "Windows Defender tampering", "high"),
+    (r"Set-MpPreference.*(?:-Disable|\bDisabled?\b)|Add-MpPreference.*-Exclusion", "Windows Defender tampering", "high"),
     (r"netsh.*firewall.*disable|netsh advfirewall set.*state\s+off", "Firewall disabled", "high"),
     (r"Set-ExecutionPolicy.*Unrestricted|Set-ExecutionPolicy.*Bypass", "Execution policy weakened", "medium"),
     (r"attrib.*\+h|attrib.*\+s", "Hiding files (attrib)", "low"),

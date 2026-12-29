@@ -24,6 +24,26 @@ from app.event_content import event_text
 # keywords that make a stray script suspicious.
 _MODULE_PATH = re.compile(r"\\WindowsPowerShell\\(?:v1\.0\\)?Modules\\", re.I)
 
+# Groups that give control of the computer or the domain. The last part of the
+# id is the same on every Windows, whatever language the name is in.
+_POWER_LOCAL = {"544", "547", "548", "549", "550", "551", "555", "556", "578", "580"}
+_POWER_DOMAIN = {"512", "516", "518", "519", "520", "521", "526", "527"}
+_POWER_NAMES = {"dnsadmins", "organization management", "exchange trusted subsystem",
+                "exchange windows permissions", "exchange servers", "security administrator"}
+
+
+def _group_power(sid: str, name: str) -> str:
+    """privileged | everyone (Users, None, Domain Users...) | other | unknown"""
+    if name.lower() in _POWER_NAMES:
+        return "privileged"
+    last = sid.rsplit("-", 1)[-1]
+    if sid.startswith("S-1-5-32-"):
+        return "privileged" if last in _POWER_LOCAL else "everyone" if last in ("545", "546") else "other"
+    if sid.startswith("S-1-5-21-"):
+        return "privileged" if last in _POWER_DOMAIN else "everyone" if last in ("513", "514", "515") else "other"
+    return "unknown"
+
+
 BRUTE_FORCE_THRESHOLD = 5  # failed logons from same source
 
 
@@ -101,12 +121,18 @@ def detect_eventlogs(engine, key: str, rows: list[dict]) -> None:
             )
 
         elif eid in (4728, 4732, 4756):  # Added to privileged group
+            group = engine._get(event, ["TargetUserName"])
+            power = _group_power(engine._get(event, ["TargetSid"]), group)
+            if power == "everyone":
+                continue    # each new account joins these by itself
+            member = engine._get(event, ["MemberSid", "MemberName"])
             engine._add_finding(
-                "privilege_escalation", "high",
-                "Account added to privileged group",
-                f"Event {eid} — a member was added to a security group at {timestamp}",
+                "privilege_escalation", "low" if power == "other" else "high",
+                "Account added to a group" if power == "other" else "Account added to privileged group",
+                f"Event {eid} — {member or 'a member'} was added to "
+                f"{repr(group) if group else 'a security group'} at {timestamp}",
                 key, evidence,
-                score=70, mitre="T1098",  # Account Manipulation
+                score=30 if power == "other" else 70, mitre="T1098",  # Account Manipulation
             )
 
         elif eid in (4697, 7045):  # Service installed

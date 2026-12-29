@@ -83,7 +83,7 @@ async def test_single_unreadable_event_log_is_an_error_not_text(tmp_path):
     path = tmp_path / "broken.evtx"
     path.write_bytes(b"not an event log")
     result = await CollectorManager().process_upload(str(path))
-    assert result["source_type"] == "evtx" and "No events" in result["data"]["error"]
+    assert result["source_type"] == "evtx" and "could not be read" in result["data"]["error"]
 
 
 @pytest.mark.parametrize("ip,public", [("10.5.6.7", False), ("172.20.1.1", False), ("8.8.8.8", True),

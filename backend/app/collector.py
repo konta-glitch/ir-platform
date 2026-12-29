@@ -544,7 +544,8 @@ class CollectorManager:
             extracted_data = _evtx_artifacts({}, file_path.name, _parse_evtx_bytes(
                 file_path.read_bytes(), issues=issues))
             if not extracted_data:
-                extracted_data["error"] = "No events could be read from this event log. " + "; ".join(issues)
+                extracted_data["error"] = ("This event log could not be read: " + "; ".join(issues) if issues
+                                           else "This event log is empty.")
             for issue in issues:
                 note_limit(extracted_data, file_path.name, issue)
             source_type = "evtx"

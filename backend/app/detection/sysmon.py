@@ -25,7 +25,7 @@ built-in Windows logs at all.
 from __future__ import annotations
 import re
 
-from app.detection.base import SUSPICIOUS_CMDLINE, LOLBINS
+from app.detection.base import SUSPICIOUS_CMDLINE, LOLBINS, location_of
 
 # Office / browser / server processes whose child processes are suspicious —
 # same set processes.py uses, kept here so the Sysmon path applies identical
@@ -50,6 +50,28 @@ LSASS_ACCESS_ALLOWLIST = {
     "svchost.exe", "msmpeng.exe", "msascuil.exe", "nissrv.exe",
     "sentinelagent.exe", "csfalconservice.exe", "cb.exe", "cbcomms.exe",
 }
+
+
+# ── What is normal on every Windows ──────────────────────────────────────
+# Checked against 784,000 events of clean computers (evtx-baseline). A name
+# alone proves nothing (malware is called svchost.exe too), so these look at
+# the full path.
+_SYSTEM_PATH = re.compile(
+    r"^(?:\\\?\?\\)?(?:[a-z]:\\(?:windows\\(?:system32|syswow64|winsxs|servicing|microsoft\.net)|program files(?: \(x86\))?"
+    r"|programdata\\microsoft\\windows defender)|%+(?:systemroot|windir)%+\\(?:system32|syswow64)"
+    r"|%+programfiles(?:\(x86\))?%+|\\?systemroot\\(?:system32|syswow64)|system32|syswow64)\\", re.I)
+_INTERPRETER = re.compile(
+    r"\b(?:powershell|pwsh|cmd|mshta|wscript|cscript|rundll32|regsvr32|certutil|bitsadmin)(?:\.exe)?\b"
+    r"|comspec|https?://", re.I)
+
+
+def _in_system_path(path: str) -> bool:
+    return bool(_SYSTEM_PATH.match(path.strip().strip('"')))
+
+
+def _ordinary_program(command: str) -> bool:
+    """Starts a program installed in the usual place, not through a script host."""
+    return _in_system_path(command) and not _INTERPRETER.search(command)
 
 
 def _get(row, keys, default=""):
@@ -83,7 +105,7 @@ def detect_sysmon(engine, key: str, rows: list[dict]) -> None:
             _sysmon_named_pipe(engine, key, idx, row)
         elif eid == "25":
             _sysmon_process_tampering(engine, key, idx, row)
-        elif eid in ("12", "13"):
+        elif eid == "13":
             _sysmon_registry(engine, key, idx, row)
         elif eid == "6":
             _sysmon_driver_load(engine, key, idx, row)
@@ -170,6 +192,15 @@ def _sysmon_network(engine, key, idx, row, pid_image):
             key, evidence, score=70, mitre="T1571",
         )
     # LOLBin making an external network connection is inherently suspicious
+    elif name == "msiexec.exe" and dip and _in_system_path(image):
+        # Windows Installer downloads packages itself; attackers use that too.
+        engine._add_finding(
+            "network_anomaly", "low",
+            "Sysmon: Windows Installer made a network connection",
+            f"msiexec.exe connected to {dip}:{dport} — normal for many installers; "
+            f"check which package was installed at that time.",
+            key, evidence, score=25, mitre="T1218.007",
+        )
     elif name in LOLBINS and dip and not dip.startswith(("127.", "::1", "0.0", "169.254", "fe80")):
         engine._add_finding(
             "network_anomaly", "high",
@@ -185,6 +216,9 @@ def _sysmon_remote_thread(engine, key, idx, row):
     """Event 8 — CreateRemoteThread = classic process injection."""
     source = _get(row, ["SourceImage"]).split("\\")[-1].lower()
     target = _get(row, ["TargetImage"]).split("\\")[-1].lower()
+    source_path = _get(row, ["SourceImage"])
+    if source in ("csrss.exe", "msmpeng.exe") and _in_system_path(source_path) and target != "lsass.exe":
+        return      # Ctrl+C handling in consoles, and Defender scanning a process
     evidence = {"row_index": idx, "name": source, "source": source, "target": target}
     # Injection INTO lsass or a system process, or FROM an unusual source
     engine._add_finding(
@@ -204,24 +238,47 @@ def _sysmon_process_access(engine, key, idx, row):
     access = _get(row, ["GrantedAccess"])
     call_trace = _get(row, ["CallTrace"])
 
-    if target == "lsass.exe" and source not in LSASS_ACCESS_ALLOWLIST:
-        # GrantedAccess 0x1010/0x1410/0x143a etc. = read memory (dump) rights
-        evidence = {"row_index": idx, "name": source, "source": source,
-                    "target": target, "granted_access": access,
-                    "call_trace": call_trace[:200]}
-        # Unknown/unsigned modules in the call trace strengthen the signal
-        suspicious_trace = "unknown" in call_trace.lower() or "|UNKNOWN(" in call_trace
-        engine._add_finding(
-            "credential_access", "critical" if suspicious_trace else "high",
-            f"Sysmon: lsass.exe memory access by '{source}'",
-            f"'{source}' opened a handle to lsass.exe (Event 10, access {access}) — "
-            f"reading lsass memory is the core of credential dumping "
-            f"(Mimikatz, comsvcs MiniDump, procdump). "
-            + ("Call trace contains unknown/unsigned modules, strengthening this signal."
-               if suspicious_trace else "Verify the accessing process is a legitimate security tool."),
-            key, evidence,
-            score=90 if suspicious_trace else 78, mitre="T1003.001",  # LSASS Memory
-        )
+    if target != "lsass.exe":
+        return
+    source_path = _get(row, ["SourceImage"])
+    trace = call_trace.lower()
+    dumping = any(lib in trace for lib in ("dbghelp", "dbgcore", "comsvcs"))
+    unknown = "unknown" in trace        # code that belongs to no file on disk
+    installed = _in_system_path(source_path)
+    try:
+        rights = int(access, 16)
+    except ValueError:
+        rights = 0x10                   # not recorded: assume it could read
+    if not rights & 0x10:
+        return                          # cannot read memory, so cannot dump it
+    if source in LSASS_ACCESS_ALLOWLIST and installed and not dumping:
+        return
+
+    # 0x1410 is what every "list the running processes" call asks for.
+    only_listing = rights in (0x1410, 0x410) and not unknown
+    if dumping or unknown:
+        severity, score = "critical", 90
+    elif installed and source not in LOLBINS - {"msiexec.exe"}:
+        severity, score = "low", 30
+    elif only_listing:
+        severity, score = "medium", 55
+    else:
+        severity, score = "high", 78
+    why = ("The call came through a memory-dump library." if dumping else
+           "The call came from code that is not in any file on disk." if unknown else
+           "The program is installed in the usual place and nothing points to a dump."
+           if severity == "low" else
+           "The requested rights are also used to list running processes." if only_listing else
+           "Verify that the program is a legitimate security tool.")
+    engine._add_finding(
+        "credential_access", severity,
+        f"Sysmon: lsass.exe memory access by '{source}'",
+        f"'{source_path or source}' opened lsass.exe with rights to read its memory "
+        f"(Event 10, access {access}); that is how passwords are dumped. {why}",
+        key, {"row_index": idx, "name": source, "source": source, "path": source_path,
+              "target": target, "granted_access": access, "call_trace": call_trace[:200]},
+        score=score, mitre="T1003.001",  # LSASS Memory
+    )
 
 
 def _sysmon_file_create(engine, key, idx, row):
@@ -230,20 +287,42 @@ def _sysmon_file_create(engine, key, idx, row):
     image = _get(row, ["Image"]).split("\\")[-1].lower()
     if not target:
         return
-    # Only flag dropped executables/scripts in suspicious locations
-    if re.search(r"\.(exe|dll|ps1|vbs|js|bat|cmd|scr|hta|jar|lnk)$", target, re.IGNORECASE):
-        name = target.split("\\")[-1]
-        for pattern, desc, sev in engine._check_suspicious_paths(target, proc_name=name):
-            if sev in ("critical", "high", "medium"):
-                engine._add_finding(
-                    "execution", "medium",
-                    f"Sysmon: executable/script dropped in suspicious location",
-                    f"'{image}' created '{target}' ({desc}) — file drop in a "
-                    f"user-writable/suspicious path.",
-                    key, {"row_index": idx, "name": name, "path": target, "creator": image},
-                    score=45, mitre="T1105",
-                )
-                break
+    if not re.search(r"\.(exe|dll|ps1|vbs|js|bat|cmd|scr|hta|jar|lnk)$", target, re.IGNORECASE):
+        return
+    name = target.split("\\")[-1]
+    if re.match(r"__PSScriptPolicyTest_", name, re.I):
+        return      # PowerShell writes and deletes this file at every start
+    evidence = {"row_index": idx, "name": name, "path": target, "creator": image}
+
+    if re.search(r"\\Start Menu\\Programs\\Startup\\", target, re.I):
+        engine._add_finding(
+            "persistence", "medium", "Sysmon: file placed in the Startup folder",
+            f"'{image}' created '{target}' — it will start at every logon.",
+            key, evidence, score=60, mitre="T1547.001")
+        return
+    place = next((d for _, d, sev in engine._check_suspicious_paths(target, proc_name=name)
+                  if sev in ("critical", "high", "medium")), None)
+    if place is None:
+        return
+    # Every installer unpacks programs into Temp and every browser saves them
+    # into Downloads. What matters is who wrote the file, or an odd place.
+    compiled = re.search(r"\\([a-z0-9_]{8})\\\1\.dll$", target, re.I)       # PowerShell Add-Type
+    by_dropper = not compiled and (
+        image in (LOLBINS - {"msiexec.exe"}) or image in SUSPICIOUS_PARENTS
+        or image in ("system", "mstsc.exe"))    # "System" = written over the network
+    odd_place = any(x in place for x in ("Public", "Recycle", "PerfLogs", "Windows root"))
+    if by_dropper or odd_place:
+        engine._add_finding(
+            "execution", "medium",
+            "Sysmon: executable/script dropped in suspicious location",
+            f"'{image}' created '{target}' ({location_of(place)}).",
+            key, evidence, score=45, mitre="T1105")
+    else:
+        engine._add_finding(
+            "execution", "low",
+            "Sysmon: program or script written to a temporary or download folder",
+            f"'{image}' created '{target}' — usual for installers and downloads.",
+            key, evidence, score=15, mitre="T1105")
 
 
 def _sysmon_named_pipe(engine, key, idx, row):
@@ -255,16 +334,20 @@ def _sysmon_named_pipe(engine, key, idx, row):
     # Named pipes used by known offensive tools (Cobalt Strike default patterns,
     # PsExec, Metasploit). These are high-signal because legit software rarely
     # uses these specific names.
+    # Each pattern describes the whole name: a loose r"\\d{4,}" matched every pipe
+    # with a process id or a time in it, PowerShell's own included.
     KNOWN_BAD_PIPES = [
-        (r"\\?msagent_", "Cobalt Strike default pipe"),
-        (r"\\?MSSE-", "Cobalt Strike named pipe"),
-        (r"\\?postex_", "Cobalt Strike post-exploitation pipe"),
-        (r"\\?status_", "Cobalt Strike pipe pattern"),
-        (r"\\?psexesvc", "PsExec service pipe"),
-        (r"\\?paexec", "PAExec pipe"),
-        (r"\\?remcom_", "RemCom lateral tool pipe"),
-        (r"\\?csexecsvc", "CSExec pipe"),
-        (r"\\?\d{4,}", "Metasploit-style numeric pipe"),
+        (r"^\\?msagent_[0-9a-f]+", "Cobalt Strike default pipe"),
+        (r"^\\?MSSE-\d+-server", "Cobalt Strike named pipe"),
+        (r"^\\?postex_", "Cobalt Strike post-exploitation pipe"),
+        (r"^\\?status_[0-9a-f]+$", "Cobalt Strike pipe pattern"),
+        (r"^\\?psexesvc", "PsExec service pipe"),
+        (r"-\d+-(?:stdin|stdout|stderr)$", "PsExec-style pipe under another name"),
+        (r"^\\?paexec", "PAExec pipe"),
+        (r"^\\?remcom_", "RemCom lateral tool pipe"),
+        (r"^\\?csexecsvc", "CSExec pipe"),
+        (r"^\\?\d{4,}$", "Metasploit-style numeric pipe"),
+        (r"^\\?[^\\]+\\pipe\\", "fake path to a system pipe, used to steal the SYSTEM token"),
     ]
     for pattern, desc in KNOWN_BAD_PIPES:
         if re.search(pattern, pipe, re.IGNORECASE):
@@ -296,31 +379,63 @@ def _sysmon_process_tampering(engine, key, idx, row):
     )
 
 
+def _autostart_entry(target: str, value: str) -> tuple | None:
+    """(what it is, severity, technique) for a registry value that starts
+    something, or None. Judged by the value name and by what it starts: under
+    \\Services\\ alone Windows writes thousands of harmless values."""
+    t, v = target.lower(), value.strip()
+    if not v:
+        return None
+    severity = "low" if _ordinary_program(v) else "medium"
+    if re.search(r"\\currentversion\\(?:policies\\explorer\\)?run(?:once|onceex|services|servicesonce)?\\", t):
+        return "program that starts at logon", severity, "T1547.001"
+    if re.search(r"\\services\\[^\\]+\\(?:parameters\\servicedll|servicedll|imagepath)$", t):
+        # An ordinary service is already reported from the System log.
+        return ("service program", "medium", "T1543.003") if severity == "medium" else None
+    if re.search(r"\\winlogon\\(?:shell|userinit)$", t):
+        normal = re.fullmatch(r'(?:explorer\.exe|(?:[a-z]:\\windows\\system32\\)?userinit\.exe,?)', v, re.I)
+        return None if normal else ("changed Windows logon program", "high", "T1547.004")
+    found = re.search(r"\\image file execution options\\([^\\]+)\\(debugger|globalflag|verifierdlls)$", t)
+    if found:
+        login_tool = found.group(1) in ("sethc.exe", "utilman.exe", "osk.exe", "magnify.exe", "narrator.exe",
+                                        "displayswitch.exe", "atbroker.exe")
+        return ("program replaced by another one", "high" if login_tool else "medium",
+                "T1546.008" if login_tool else "T1546.012")
+    if re.search(r"\\silentprocessexit\\[^\\]+\\monitorprocess$", t):
+        return "program started when another one closes", "medium", "T1546.012"
+    if t.endswith("\\appinit_dlls") or (t.endswith("\\loadappinit_dlls") and "1)" in v):
+        return "library loaded into every program", "medium", "T1546.010"
+    if "\\services\\portproxy\\" in t:
+        return "port forwarding", "medium", "T1090.001"
+    if t.endswith("\\services\\ntds\\directoryserviceextpt"):
+        return "library loaded into LSASS", "high", "T1547.008"
+    found = re.search(r"\\services\\(windefend|wdfilter|wdnisdrv|wdnissvc|sense|mpssvc|wscsvc|eventlog|sysmon(?:64|drv)?)"
+                      r"\\start$", t)
+    if found and re.search(r"0x0*4\)", v):
+        return "security service disabled", "high", "T1562.001"
+    if "\\lanmanserver\\shares\\" in t and "\\shares\\security\\" not in t:
+        return "new shared folder", "medium", "T1135"
+    if t.endswith("\\lanmanserver\\parameters\\nullsessionpipes"):
+        return "pipes open without a password", "medium", "T1112"
+    return None
+
+
 def _sysmon_registry(engine, key, idx, row):
-    """Events 12/13 — registry. Flag autorun/persistence key modifications."""
+    """Event 13 — a registry value was set. Autostart and persistence values."""
     target = _get(row, ["TargetObject"])
     image = _get(row, ["Image"]).split("\\")[-1].lower()
     details = _get(row, ["Details"])
-    if not target:
+    found = _autostart_entry(target, details) if target else None
+    if not found:
         return
-    AUTORUN_MARKERS = (
-        "\\currentversion\\run", "\\currentversion\\runonce",
-        "\\winlogon\\shell", "\\winlogon\\userinit",
-        "\\image file execution options", "\\appinit_dlls",
-        "\\currentversion\\policies\\explorer\\run",
-        "\\services\\", "\\currentcontrolset\\services",
+    what, severity, technique = found
+    engine._add_finding(
+        "persistence", severity,
+        f"Sysmon: autorun/persistence registry modification ({what})",
+        f"'{image}' set registry value '{target}' = {details[:200]}",
+        key, {"row_index": idx, "name": image, "key": target, "value": details[:200]},
+        score={"high": 75, "medium": 55}.get(severity, 25), mitre=technique,
     )
-    tl = target.lower()
-    if any(m in tl for m in AUTORUN_MARKERS):
-        engine._add_finding(
-            "persistence", "medium",
-            f"Sysmon: autorun/persistence registry modification",
-            f"'{image}' modified registry key '{target}'"
-            + (f" = {details[:100]}" if details else "")
-            + " — a known autostart/persistence location.",
-            key, {"row_index": idx, "name": image, "key": target, "value": details[:200]},
-            score=55, mitre="T1547.001",
-        )
 
 
 def _sysmon_driver_load(engine, key, idx, row):
