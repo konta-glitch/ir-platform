@@ -145,7 +145,6 @@ class Orchestrator:
             "suspicious_chains":          correlation_result.get("suspicious_chains", [])[:30],
             "frequency_summary":          correlation_result.get("frequency_summary", {}),
             "timeline":                   correlation_result.get("timeline", [])[:200],
-            "entity_graph":               correlation_result.get("entity_graph", {"nodes": [], "edges": []}),
             "engine_version":             ENGINE_VERSION,
             "analyzed_at":                datetime.utcnow().isoformat(),
         }

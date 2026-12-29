@@ -490,16 +490,6 @@ async def get_investigation_status(job_id: str):
     return job
 
 
-@app.get("/api/incidents/{incident_id}/graph")
-async def get_incident_graph(incident_id: str):
-    """Return the entity connectivity graph (processes, IPs, users, files)."""
-    incident = orchestrator.get_incident(incident_id)
-    if not incident:
-        raise HTTPException(404, "Incident not found")
-    graph = incident.raw_artifacts.get("entity_graph", {"nodes": [], "edges": []})
-    return graph
-
-
 @app.get("/api/incidents/{incident_id}/chain")
 async def get_investigation_chain(incident_id: str, all: bool = False):
     """How the evidence leads to the conclusion (see investigation_chain.py)."""
