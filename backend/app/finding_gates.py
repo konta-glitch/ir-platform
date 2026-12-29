@@ -188,6 +188,10 @@ def finalize_verdict(verdict: dict, findings: list[dict], steps: list[dict],
 
 # ── Attack narrative ──────────────────────────────────────────────────────
 
+_HEADING = re.compile(
+    r"^[\s*#]*(?:(?:final|incident|attack) )*(?:narrative|threat assessment)[\s*#:]*(?:\n|$)", re.I)
+
+
 def gate_narrative(narrative: dict, findings: list[dict]) -> dict:
     """Drop per-finding notes about findings that don't exist and label
     invented ids in the prose."""
@@ -215,7 +219,9 @@ def gate_narrative(narrative: dict, findings: list[dict]) -> dict:
         out[field] = kept
     for field in ("attack_narrative", "threat_assessment"):
         if narrative.get(field):
-            out[field] = mark_unknown_ids(_text(narrative[field]), known)
+            # The report prints its own heading; models often add another one.
+            text = _HEADING.sub("", _text(narrative[field])).strip()
+            out[field] = mark_unknown_ids(text, known)
     if invented:
         out["invented_ids"] = sorted(invented)
         logger.warning(f"Narrative cited findings that do not exist: {sorted(invented)}")

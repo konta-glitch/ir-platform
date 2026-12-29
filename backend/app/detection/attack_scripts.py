@@ -40,6 +40,10 @@ _RMM_REMOVER = re.compile(r"rmm[^\n]{0,30}remov(?:er|al)|remove-rmm", re.I)
 _RMM_NAMES = re.compile(r"netlock|rmm\.agent|screenconnect|anydesk|simplehelp|teamviewer|"
                         r"atera|splashtop|action1|centrastage|rustdesk", re.I)
 _LOCAL_PATH = re.compile(r"[\"']([A-Za-z]:\\[^\"'\r\n$*%]{1,120})[\"']")
+# Every computer has these. As "malicious" indicators they would only do harm.
+_COMMON_FOLDER = re.compile(
+    r"^[A-Za-z]:\\(?:users|windows(?:\\(?:system32|syswow64|temp|systemtemp))?|program files"
+    r"(?: \(x86\))?|programdata|temp|users\\public)?\\*$", re.I)
 _TRANSFER = re.compile(r"Transferred files with action '(\w+)':\s*(.*?)\s*(?:Version:|$)", re.S)
 
 
@@ -120,7 +124,8 @@ def _examine(text: str) -> dict | None:
     else:
         return None
     if verdict[0] != "medium" and not remover:
-        iocs += [("path", p) for p in list(dict.fromkeys(_LOCAL_PATH.findall(text)))[:4]]
+        iocs += [("path", p) for p in dict.fromkeys(_LOCAL_PATH.findall(text))
+                 if not _COMMON_FOLDER.match(p)][:6]
     return {"verdict": verdict, "does": does, "iocs": iocs}
 
 
@@ -150,6 +155,13 @@ def detect_attack_scripts(engine, key: str, rows: list[dict]) -> None:
     _detect_transfers(engine, key, rows)
 
 
+def read_transfer(row: dict):
+    """(action, file names) of a ScreenConnect transfer event, or None."""
+    text = flat_text(row.get("Data") or row.get("EventData_Data") or row.get("data") or "")
+    found = _TRANSFER.search(text.replace("\\r", "\r").replace("\\n", "\n"))
+    return found and (found.group(1), [f.strip() for f in found.group(2).splitlines() if f.strip()])
+
+
 def _detect_transfers(engine, key: str, rows: list[dict]) -> None:
     runs, commands = [], []
     for idx, row in enumerate(rows):
@@ -157,10 +169,9 @@ def _detect_transfers(engine, key: str, rows: list[dict]) -> None:
             continue
         text = flat_text(row.get("Data") or row.get("EventData_Data") or row.get("data") or "")
         when = str(row.get("timestamp") or "")[:19]
-        found = _TRANSFER.search(text.replace("\\r", "\r").replace("\\n", "\n"))
-        if found:
-            files = [f.strip() for f in found.group(2).splitlines() if f.strip()]
-            runs.append((when, idx, found.group(1), files))
+        sent = read_transfer(row)
+        if sent:
+            runs.append((when, idx, *sent))
         elif "Executed command" in text:
             commands.append(when)
     if not runs:

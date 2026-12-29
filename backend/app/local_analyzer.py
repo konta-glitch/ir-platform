@@ -19,6 +19,7 @@ import re
 import logging
 from typing import Any
 
+from app.attack_names import TECHNIQUE_NAMES
 from app.config import get_settings
 from app.detection_engine import _cluster_findings_by_folder
 from app.detection.clustering import group_findings_for_narrative
@@ -846,7 +847,7 @@ Data type: {data_type}
         for tech in techniques:
             if tech.confidence < 0.5:
                 escalation_items.append(EscalationItem(
-                    question=f"Confirm {tech.technique_id} ({tech.technique_name}): {tech.evidence}",
+                    question=f"Confirm {tech.technique_id} ({TECHNIQUE_NAMES.get(tech.technique_id, tech.technique_name)}): {tech.evidence}",
                     category="attribution",
                     context=tech.evidence,
                     priority="medium",

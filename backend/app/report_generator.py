@@ -136,6 +136,13 @@ def generate_report(incident: Incident) -> dict:
     # them rather than calling everything SUSPECTED.
     tiers = recount(findings) if any(f.get("tier") for f in findings) else {}
 
+    # Names replaced during the analysis and names replaced for questions that were
+    # approved later are kept in two places.
+    mappings = {(m.original, m.anonymized): m for m in
+                list(incident.anonymization_mappings)
+                + (list(e.anonymization_mappings) if e else [])}
+    replaced = [f"{m.category}: {m.original} -> {m.anonymized}" for m in mappings.values()]
+
     report = {
         "metadata": {
             "report_id": f"IR-{incident.id}",
@@ -183,8 +190,10 @@ def generate_report(incident: Incident) -> dict:
         "analysis_state_note": _state_note(incident.raw_artifacts),
         "mitre_coverage": mitre_coverage,
         "anonymization": {
-            "total_redacted": len(incident.anonymization_mappings),
-            "by_category": _count_by_category(incident.anonymization_mappings),
+            "total_redacted": len(replaced),
+            "replaced": replaced[:40],
+            "sent_text": list(e.sent_text) if e else [],
+            "by_category": _count_by_category(mappings.values()),
         },
         "iocs": [],
         "mitre_techniques": [],
@@ -254,7 +263,9 @@ def generate_report(incident: Incident) -> dict:
                 "category": item.category,
                 "priority": item.priority,
                 "status": (
-                    "resolved_cloud" if item.resolved_by_cloud
+                    "resolved_cloud" if item.resolved_by_cloud or any(
+                        x.startswith(f"[Cloud] {item.question}: ")
+                        for x in (a.cloud_enrichments if a else []))
                     else "resolved_local" if item.resolved_locally
                     else "pending"
                 ),
@@ -402,6 +413,10 @@ def generate_markdown(incident: Incident) -> str:
             for cat, count in sorted(r["anonymization"]["by_category"].items(),
                                       key=lambda x: -x[1]):
                 lines.append(f"- {cat}: {count}")
+        lines += ["", "Replaced (original -> what the cloud saw):", ""]
+        lines += [f"- `{x}`" for x in r["anonymization"]["replaced"]]
+        if total_redacted > len(r["anonymization"]["replaced"]):
+            lines.append(f"- ... {total_redacted - len(r['anonymization']['replaced'])} more")
     elif r.get("cloud_blocked"):
         lines.append(f"**Nothing was sent to the cloud.** {r['cloud_blocked']}")
     elif r.get("cloud_used"):
@@ -411,6 +426,8 @@ def generate_markdown(incident: Incident) -> str:
     else:
         lines.append("No data was sent to the cloud — analysis ran entirely "
                      "on-device, so no anonymization was needed.")
+    for sent in r["anonymization"]["sent_text"]:
+        lines += ["", "Exactly what was sent:", "", "````text", sent, "````"]
     lines.append("")
 
     # IOCs

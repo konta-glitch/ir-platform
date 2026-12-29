@@ -88,8 +88,7 @@ def attach_event_content(findings: list[dict], structured_data: dict) -> int:
         ev["event_content"] = content
         # These were dumps of the same row, cut off inside the system header.
         for old in ("data", "matched_data"):
-            if str(ev.get(old, "")).startswith("{'Provider"):
-                ev.pop(old)
+            ev.pop(old, None)
         lines = [one_line(rows[idx])]
         for locator in f.get("occurrence_locators") or []:
             m = re.search(r"\(row (\d+)\)$", str(locator))

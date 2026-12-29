@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
+import re
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -211,6 +212,11 @@ class IncidentService:
                     ))
                     mitre_seen.add(finding["mitre"])
 
+        # A bare name says nothing that the full path does not already say.
+        full = [re.split(r"[\\/]", i.value.lower())[-1] for i in analysis.iocs
+                if re.search(r"[\\/]", i.value)]
+        analysis.iocs = [i for i in analysis.iocs
+                         if i.type != "filename" or i.value.lower() not in full]
         return analysis
 
 
@@ -424,6 +430,8 @@ class EscalationService:
             items=anon_gaps, incident_summary=summary_anon
         )
         enriched_gaps = self._deanonymize_gaps(enriched_anon, mappings)
+        if getattr(self._cloud, "last_sent", ""):
+            escalation.sent_text.append(self._cloud.last_sent)
 
         cloud_resolved = sum(1 for g in enriched_gaps if g.resolved_by_cloud)
         escalation.cloud_responded = cloud_resolved

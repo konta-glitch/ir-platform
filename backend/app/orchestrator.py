@@ -448,6 +448,13 @@ class Orchestrator:
                 "Claude API key not configured. Add ANTHROPIC_API_KEY to .env and restart."
             )
 
+        # Older versions forgot to mark a question as answered.
+        known = incident.analysis.cloud_enrichments if incident.analysis else []
+        for i in incident.escalation.items:
+            prefix = f"[Cloud] {i.question}: "
+            answer = next((k[len(prefix):] for k in known if k.startswith(prefix)), "")
+            if answer and not i.resolved_by_cloud:
+                i.cloud_answer, i.resolved_by_cloud = answer, True
         unresolved = [
             i for i in incident.escalation.items
             if not i.resolved_by_cloud and not i.resolved_locally
@@ -465,6 +472,13 @@ class Orchestrator:
                              f"Check that LM Studio is running and try again.") from exc
         enriched_anon = await self.cloud.escalate(items=anon_gaps, incident_summary=anon_summary)
         enriched = self.escalation._deanonymize_gaps(enriched_anon, mappings)
+        # These are copies. Without this the answered questions stayed "pending"
+        # and one more click would have sent them again.
+        for gap, answered in zip(unresolved, enriched):
+            gap.cloud_answer = answered.cloud_answer
+            gap.resolved_by_cloud = answered.resolved_by_cloud
+        if getattr(self.cloud, "last_sent", ""):
+            incident.escalation.sent_text.append(self.cloud.last_sent)
 
         cloud_resolved = sum(1 for g in enriched if g.resolved_by_cloud)
         incident.escalation.sent_to_cloud  += len(unresolved)
@@ -553,8 +567,10 @@ class Orchestrator:
         if include_enrichment and incident.analysis and incident.analysis.cloud_enrichments:
             enrich = "\n".join(f"- {e}" for e in incident.analysis.cloud_enrichments)
             context_parts.append(
-                "Cloud analyst (Claude) answered these earlier knowledge gaps — "
-                "use them as corroborating intelligence:\n" + enrich
+                "General background from a cloud model that has NOT seen the evidence. It is "
+                "not a finding and proves nothing about this host. Do not name a threat "
+                "type, group or goal (ransomware, for example) that only appears here:\n"
+                + enrich
             )
         prior_context = incident.raw_artifacts.get("analyst_context", "")
         if prior_context:

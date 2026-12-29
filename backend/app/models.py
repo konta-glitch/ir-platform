@@ -127,6 +127,8 @@ class EscalationDecision(BaseModel):
     items:                  list[EscalationItem]         = []
     anonymization_mappings: list[AnonymizationMapping]   = []
     pii_redacted:           int  = 0
+    # Word for word what left this machine, so it can be checked afterwards.
+    sent_text:              list[str] = Field(default_factory=list)
     # Set when nothing was sent because anonymization was not complete.
     blocked_reason:         str  = ""
 

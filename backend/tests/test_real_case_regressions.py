@@ -455,7 +455,8 @@ def test_script_that_sends_browser_data_out_is_critical():
     assign_tiers([f], {_PS: rows})
     assert f["tier"] == "LIKELY"
     from app.services import IncidentService as S
-    a = S.merge_detection_findings(AnalysisResult(summary="", severity="high"), {"findings": [f]})
+    guess = [IOC(type="filename", value="ABC.ps1", confidence=.4)]
+    a = S.merge_detection_findings(AnalysisResult(summary="", severity="high", iocs=guess), {"findings": [f]})
     assert {i.type for i in a.iocs} == {"telegram_bot_id", "telegram_chat_id", "path"}
     assert all(i.malicious for i in a.iocs)
 
@@ -531,3 +532,77 @@ def test_export_of_scripts(tmp_path):
     assert "a.ps1" in text and "# chrome history\npart two" in text
     assert "Get-Date" not in text and _TOKEN not in text
     assert _TOKEN in export(SqliteRowSource(path), with_secrets=True)
+
+
+def test_export_finds_traces_on_disk(tmp_path):
+    from app.export_scripts import export
+    from app.row_store import MemoryRowSource
+    sc = {"event_id": 201, "provider": "ScreenConnect", "timestamp": "2026-04-07 10:00:00",
+          "Data": ["Transferred files with action 'RunElevated':\r\na.ps1\r\nsetup26.scr\r\n\r\nVersion: 1\r\n"]}
+    script = _script("# chrome history\n$t='api.telegram.org'; $d = 'C:\\X'; $u='C:\\Users'")
+    text = export(MemoryRowSource({
+        _PS: [script], "evtx_Application": [sc],
+        "MFT": [{"path": "C:\\X\\History.txt", "size": 9}, {"path": "C:\\Xylo\\one.txt"},
+                {"path": "C:\\Users\\u\\two.txt"}, {"path": "D:/up/setup26.scr"}, {"path": "D:/up/za.ps1x"}]}))
+    traces = text.split("TRACES")[1]
+    assert "History.txt" in traces and "D:/up/setup26.scr" in traces
+    assert not any(x in traces for x in ("Xylo", "two.txt", "ps1x"))
+
+
+def test_common_folders_are_not_indicators():
+    f, = [x for x in _run([_script(f"# chrome history\n$t='{_TOKEN}' #telegram\n$a='C:\\Users'; $b='C:\\Windows\\Temp'; "
+                                   "$c='C:\\X'")]) if x["category"] == "malicious_script"]
+    assert [i["value"] for i in f["evidence"]["iocs"] if i["type"] == "path"] == ["C:\\X"]
+
+
+@pytest.mark.parametrize("new,kept", [
+    (r"CoreService\MdDisableResController = 0x0", False),
+    (r"SpyNet\SpyNetReportingLocation = SOAP:https://wdcp.microsoft.com", False),
+    (r"SpyNet\SpyNetReporting = 0x0", True), (r"SpyNet\SpyNetReporting = 0x2", False),
+    (r"Real-Time Protection\DisableRealtimeMonitoring = 0x1", True),
+    (r"Real-Time Protection\DisableRealtimeMonitoring = 0x0", False),
+    (r"Features\TamperProtection = 0x5", False), (r"Features\TamperProtection = 0x4", True)])
+def test_defender_setting_must_weaken_protection(new, kept):
+    ev = {**_event(5007, "Microsoft-Windows-Windows Defender", "Microsoft-Windows-Windows Defender/Operational"),
+          "Old Value": r"Default\Exclusions\Paths\x = 0x1", "New Value": "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\" + new}
+    assert bool(_run([ev], "evtx_Microsoft-Windows-Windows Defender%4Operational")) == kept
+
+
+@pytest.mark.asyncio
+async def test_approved_questions_are_marked_and_shown_as_sent():
+    import copy
+    from types import SimpleNamespace as NS
+    from app.models import AnonymizationMapping, EscalationDecision, EscalationItem
+    from app.orchestrator import Orchestrator
+    from app.report_generator import generate_markdown
+    calls = []
+
+    async def hide(gaps, summary):
+        return [copy.copy(g) for g in gaps], "s", [
+            AnonymizationMapping(original="Contoso", anonymized="YOURORG", category="company")]
+
+    async def ask(items, incident_summary):
+        calls.append([i.question for i in items])
+        for i in items:
+            i.cloud_answer, i.resolved_by_cloud = "because", True
+        return items
+
+    inc = Incident(id="t1", title="t", analysis=AnalysisResult(
+        summary="", severity="high", cloud_enrichments=["[Cloud] old?: known"]),
+        escalation=EscalationDecision(items=[EscalationItem(question="old?"), EscalationItem(question="new?")]))
+    o = Orchestrator.__new__(Orchestrator)
+    o.incidents = NS(get=lambda _: inc, update=lambda *a, **k: inc)
+    o.cloud = NS(health_check=lambda: True, escalate=ask, last_sent="1. new? YOURORG")
+    o.escalation = NS(_anonymize_for_cloud=hide, _deanonymize_gaps=lambda g, m: g)
+    await o.escalate_incident_gaps("t1")
+    again = await o.escalate_incident_gaps("t1")
+    assert calls == [["new?"]] and again["escalated"] == 0     # nothing is sent twice
+    md = generate_markdown(inc)
+    assert "**1** identifiers were anonymized" in md and "Contoso -> YOURORG" in md
+    assert "1. new? YOURORG" in md and "[PENDING]" not in md
+
+
+@pytest.mark.parametrize("text", ["Incident Narrative**\n\nIt began.", "## **Attack narrative:**\nIt began.", "It began."])
+def test_repeated_heading_is_removed(text):
+    from app.finding_gates import gate_narrative
+    assert gate_narrative({"attack_narrative": text}, [])["attack_narrative"] == "It began."

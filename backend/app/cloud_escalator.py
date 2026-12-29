@@ -75,6 +75,7 @@ class CloudEscalator:
     def __init__(self):
         self.settings = get_settings()
         self._client: anthropic.Anthropic | None = None
+        self.last_sent = ""   # exact text of the last question that was answered
 
     def _resolve_model(self) -> str:
         """Return a valid model string, auto-correcting known-stale names."""
@@ -136,6 +137,7 @@ class CloudEscalator:
                 f"({len(user_message)} chars)"
             )
 
+            self.last_sent = ""
             client = self._get_client()
             message = client.messages.create(
                 model=self._resolve_model(),
@@ -144,6 +146,7 @@ class CloudEscalator:
                 messages=[{"role": "user", "content": user_message}],
             )
 
+            self.last_sent = user_message
             raw = message.content[0].text
             logger.info(f"Cloud response: {len(raw)} chars")
 

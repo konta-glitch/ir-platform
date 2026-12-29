@@ -124,9 +124,11 @@ def try_detect_defender_event(
         # Defender writes this for its own housekeeping too (88 times on one
         # host). Only settings that weaken protection matter.
         if "new value" in data_str.lower() and not re.search(
-                r"exclusions|disable|tamper|realtime|real-time|spynet|submitsamples|"
-                r"cloudblock|puaprotection|threatseverity|asr|controlledfolder|networkprotection",
-                data_str, re.IGNORECASE):
+                r"\\exclusions\\|\\disable\w*\s*=\s*0x0*[1-9a-f]|threatseverity|"
+                r"(?:spynetreporting|submitsamplesconsent|puaprotection|"
+                r"enablecontrolledfolderaccess|enablenetworkprotection|mpcloudblocklevel)"
+                r"\s*=\s*0x0*(?:\b|$)|tamperprotection\s*=\s*0x0*(?:4|\b)|\\asr\\",
+                data_str.split("New Value", 1)[-1], re.IGNORECASE):
             return
         engine._add_finding(
             "defense_evasion", "medium",
