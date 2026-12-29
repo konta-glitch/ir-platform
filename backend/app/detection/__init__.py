@@ -13,6 +13,7 @@ Package layout (one logical concern per file):
   execution_evidence.py          — Prefetch/Amcache/Shimcache/UserAssist/Shellbags
   file_anomalies.py               — file metadata anomaly detection
   generic.py                       — fallback for unrecognized artifacts
+  event_rules.py                    — single telling events, by log
   behavior_correlation.py           — cross-finding attack chain detection
   risk_scoring.py                    — process/entity risk aggregation
   clustering.py                       — group findings into one entity
@@ -45,6 +46,7 @@ from app.detection.sysmon import detect_sysmon
 from app.detection.attack_scripts import detect_attack_scripts
 from app.detection.auth_patterns import detect_auth_patterns
 from app.detection.defender import detect_mplog_events
+from app.detection.event_rules import detect_event_rules
 from app.detection.persistence import detect_persistence_registry, detect_lnk
 from app.detection.execution_evidence import (
     detect_execution, detect_amcache, detect_shimcache, detect_userassist,
@@ -95,6 +97,7 @@ register_route(["searchglobs", "matches", "metadata", "upload"], detect_file_ano
 # route fires, without replacing detect_eventlogs's own brute-force check.
 register_additional_pass(["evtx", "eventlog", "event", "logon"], detect_auth_patterns)
 register_additional_pass(["evtx", "eventlog", "powershell"], detect_attack_scripts)
+register_additional_pass(["evtx", "eventlog", "sysmon"], detect_event_rules)
 # Hash/IOC reputation runs alongside whichever primary detector handled a
 # hash-bearing artifact (processes, file listings, YARA matches). A hash match
 # is identity-level evidence, so it corroborates the path/content heuristics
