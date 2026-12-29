@@ -27,7 +27,7 @@ entirely.
 
 from __future__ import annotations
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 logger = logging.getLogger(__name__)
 
@@ -124,14 +124,23 @@ def aggregate_process_risk(engine) -> None:
 
     # Collect merged groups: root index → list of findings
     merged: dict[int, list[dict]] = defaultdict(list)
-    merged_keys: dict[int, set] = defaultdict(set)
     for i in finding_keys:
         root = find(i)
         merged[root].append(engine.findings[i])
-        merged_keys[root].update(finding_keys[i])
 
     summaries_emitted = 0
-    for root, group_findings in merged.items():
+    for root, all_findings in merged.items():
+        # One reason counts once: an installer that wrote 180 temporary files is
+        # not 180 times as suspicious. Low and info findings describe ordinary
+        # activity, so they cannot corroborate anything.
+        reasons: dict[tuple[str, str], dict] = {}
+        for f in all_findings:
+            if f["severity"] not in ("critical", "high", "medium"):
+                continue
+            key = (f["category"], f["title"])
+            if key not in reasons or f.get("score", 0) > reasons[key].get("score", 0):
+                reasons[key] = f
+        group_findings = list(reasons.values())
         categories = {f["category"] for f in group_findings}
         if len(categories) < MIN_CORROBORATING_CATEGORIES:
             continue
@@ -150,17 +159,14 @@ def aggregate_process_risk(engine) -> None:
 
         category_breakdown = ", ".join(sorted(categories))
 
-        # Derive a human label from the group's keys — prefer a binary name
-        # (more readable than a PID) when available, else fall back to PID.
-        keys = merged_keys[root]
-        name_keys = [v for (k, v) in keys if k == "name"]
-        pid_keys = [v for (k, v) in keys if k == "pid"]
-        if name_keys:
-            label = f"process '{name_keys[0]}'"
-            entity_kind, entity_value = "name", name_keys[0]
-        else:
-            label = f"PID {pid_keys[0]}"
-            entity_kind, entity_value = "pid", pid_keys[0]
+        # Label: the binary named most often (a name is more readable than a
+        # PID); ties by alphabet, so that two runs give the same title.
+        keys = [k for f in group_findings for k in _entity_keys(f)]
+        names = Counter(v for k, v in keys if k == "name")
+        pids = Counter(v for k, v in keys if k == "pid")
+        entity_kind, seen = ("name", names) if names else ("pid", pids)
+        entity_value = min(seen, key=lambda v: (-seen[v], v))
+        label = f"process '{entity_value}'" if names else f"PID {entity_value}"
 
         # A remote-access tool that is running AND matches a rule for that same
         # tool is one fact seen twice, not two reasons for suspicion.
@@ -168,18 +174,14 @@ def aggregate_process_risk(engine) -> None:
                        for f in group_findings)
         engine._add_finding(
             "correlated_risk",
-            # Summary severity tracks the strongest individual signal, but
-            # is never lower than 'high' — multi-signal corroboration on
-            # one entity is inherently a stronger story than any single
-            # finding suggests in isolation.
-            "medium" if only_rmm
-            else max_severity if max_severity in ("critical", "high") else "high",
+            # As severe as the strongest finding behind it, not more: several
+            # medium findings on one installer are still medium.
+            "medium" if only_rmm else max_severity,
             f"Cumulative risk: {label} corroborated by {len(categories)} finding categories",
-            f"{label} is implicated in {len(group_findings)} separate findings spanning "
-            f"{len(categories)} distinct categories ({category_breakdown}), with a combined "
-            f"risk score of {total_score}. This level of cross-category corroboration on a "
-            f"single entity is a stronger compromise indicator than any individual finding "
-            f"alone — review the full chain: {', '.join(finding_ids)}.",
+            f"{label} has {len(group_findings)} different reasons for suspicion in "
+            f"{len(categories)} categories ({category_breakdown}), with a combined "
+            f"score of {total_score}. The score says what to look at first; it is not "
+            f"proof of compromise — review the full chain: {', '.join(finding_ids)}.",
             "correlated",
             {
                 "entity_kind": entity_kind, "entity_value": entity_value,

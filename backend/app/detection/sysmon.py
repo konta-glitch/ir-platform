@@ -60,6 +60,8 @@ _SYSTEM_PATH = re.compile(
     r"^(?:\\\?\?\\)?(?:[a-z]:\\(?:windows\\(?:system32|syswow64|winsxs|servicing|microsoft\.net)|program files(?: \(x86\))?"
     r"|programdata\\microsoft\\windows defender)|%+(?:systemroot|windir)%+\\(?:system32|syswow64)"
     r"|%+programfiles(?:\(x86\))?%+|\\?systemroot\\(?:system32|syswow64)|system32|syswow64)\\", re.I)
+_WINDOWS_LIBRARY = re.compile(
+    r"^\"?(?:[a-z]:\\windows|%+(?:systemroot|windir)%+|\\?systemroot)\\(?:system32|syswow64)\\(?!.*\.\.)", re.I)
 _INTERPRETER = re.compile(
     r"\b(?:powershell|pwsh|cmd|mshta|wscript|cscript|rundll32|regsvr32|certutil|bitsadmin)(?:\.exe)?\b"
     r"|comspec|https?://", re.I)
@@ -396,7 +398,12 @@ def _autostart_entry(target: str, value: str) -> tuple | None:
     severity = "low" if _ordinary_program(v) else "medium"
     if re.search(r"\\currentversion\\(?:policies\\explorer\\)?run(?:once|onceex|services|servicesonce)?\\", t):
         return "program that starts at logon", severity, "T1547.001"
-    if re.search(r"\\services\\[^\\]+\\(?:parameters\\servicedll|servicedll|imagepath)$", t):
+    if re.search(r"\\services\\[^\\]+\\(?:parameters\\)?servicedll$", t):
+        # The System log never shows this one, and Windows' own service libraries
+        # are all in the Windows folder: RDP Wrapper replaces the Remote Desktop
+        # library with one in Program Files.
+        return None if _WINDOWS_LIBRARY.match(v) else ("service library", "medium", "T1543.003")
+    if re.search(r"\\services\\[^\\]+\\imagepath$", t):
         # An ordinary service is already reported from the System log.
         return ("service program", "medium", "T1543.003") if severity == "medium" else None
     if re.search(r"\\winlogon\\(?:shell|userinit)$", t):
