@@ -121,6 +121,13 @@ def try_detect_defender_event(
         )
 
     elif eid == 5007:  # Defender configuration changed
+        # Defender writes this for its own housekeeping too (88 times on one
+        # host). Only settings that weaken protection matter.
+        if "new value" in data_str.lower() and not re.search(
+                r"exclusions|disable|tamper|realtime|real-time|spynet|submitsamples|"
+                r"cloudblock|puaprotection|threatseverity|asr|controlledfolder|networkprotection",
+                data_str, re.IGNORECASE):
+            return
         engine._add_finding(
             "defense_evasion", "medium",
             "Windows Defender configuration changed",

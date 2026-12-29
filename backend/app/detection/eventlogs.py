@@ -18,6 +18,11 @@ from collections import defaultdict, Counter
 
 from app.detection.base import SUSPICIOUS_CMDLINE
 from app.detection.event_sources import from_expected_log
+from app.event_content import event_text
+
+# Installed there only by an administrator; the modules are full of the same
+# keywords that make a stray script suspicious.
+_MODULE_PATH = re.compile(r"\\WindowsPowerShell\\(?:v1\.0\\)?Modules\\", re.I)
 
 BRUTE_FORCE_THRESHOLD = 5  # failed logons from same source
 
@@ -37,12 +42,12 @@ def detect_eventlogs(engine, key: str, rows: list[dict]) -> None:
             continue
 
         event_id_counts[eid] += 1
-        data_str = str(event)[:500]
+        data_str = event_text(event) or str(event)[:4000]
         timestamp = engine._get(event, ["TimeCreated", "timestamp", "Timestamp", "time"])
 
         evidence = {
             "row_index": idx, "event_id": eid, "timestamp": timestamp,
-            "data": data_str,
+            "data": data_str[:500],
         }
 
         # Log-clearing events — but ONLY in the channels where they mean
@@ -109,14 +114,19 @@ def detect_eventlogs(engine, key: str, rows: list[dict]) -> None:
             # software). Default to medium; only escalate to high if the
             # service binary/command looks suspicious.
             svc_sev, svc_score = "medium", 50
+            name = engine._get(event, ["ServiceName", "param1"])
+            image = engine._get(event, ["ImagePath", "ServiceFileName", "param2"])
+            # Hardware tools (CPU-Z and the like) unpack a driver to Temp.
+            driver = "driver" in str(event.get("ServiceType", "")).lower()
             if re.search(r"-enc\b|frombase64|downloadstring|\biex\b|"
                          r"\\temp\\|\\appdata\\|powershell.*-w\s+hidden",
-                         data_str, re.IGNORECASE):
+                         image or data_str, re.IGNORECASE) and not driver:
                 svc_sev, svc_score = "high", 75
             engine._add_finding(
                 "persistence", svc_sev,
                 "New service installed",
-                f"Event {eid} — a new service was installed at {timestamp}. Data: {data_str[:200]}",
+                f"Event {eid} — a new service was installed at {timestamp}"
+                + (f": {name} — {image}" if name or image else "."),
                 key, evidence,
                 score=svc_score, mitre="T1543.003",
             )
@@ -132,18 +142,23 @@ def detect_eventlogs(engine, key: str, rows: list[dict]) -> None:
 
         elif eid == 4625:  # Failed logon
             src = re.search(r"(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})", data_str)
-            src_ip = src.group(1) if src else "unknown"
+            src_ip = (src.group(1) if src else
+                      engine._get(event, ["IpAddress", "WorkstationName"]).strip(" -") or "unknown")
             failed_logons[src_ip].append(evidence)
 
         elif eid == 4104:  # PowerShell script block
+            # Leads only: one keyword in a long script says little. Scripts that
+            # combine several such things are judged in attack_scripts.py.
+            if _MODULE_PATH.search(str(event.get("Path") or "")):
+                continue
             for pattern, desc, sev in SUSPICIOUS_CMDLINE:
-                if re.search(pattern, data_str, re.IGNORECASE):
+                if sev in ("critical", "high") and re.search(pattern, data_str, re.IGNORECASE):
                     engine._add_finding(
-                        "execution", sev,
+                        "execution", "medium",
                         f"Suspicious PowerShell script block: {desc}",
                         f"Event 4104 at {timestamp} — script block contains {desc}",
                         key, evidence,
-                        score=75, mitre="T1059.001",
+                        score=55, mitre="T1059.001",
                     )
                     break
 

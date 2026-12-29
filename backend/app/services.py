@@ -171,7 +171,21 @@ class IncidentService:
         for finding in detection_result["findings"]:
             if finding["severity"] in ("critical", "high"):
                 ev = finding["evidence"]
-                ioc_value = (ev.get("path") or ev.get("cmdline") or ev.get("remote")
+                proven = (finding["severity"] == "critical"
+                          and finding.get("tier") in ("CONFIRMED", "LIKELY"))
+                for item in ev.get("iocs") or []:
+                    if item["value"] in existing_values:
+                        continue
+                    analysis.iocs.append(IOC(
+                        type=item["type"], value=item["value"][:200],
+                        context=f"[{finding['id']}] {finding['title']}"[:200],
+                        confidence=TIER_CONFIDENCE.get(finding.get("tier"), 0.4), malicious=proven,
+                        confidence_reason=f"Taken from the evidence of {finding['id']}"))
+                    existing_values.add(item["value"])
+                # A summary is not an indicator anyone can search for.
+                summary = (ev.get("iocs") or finding["category"] in
+                           ("correlated_risk", "remote_access", "remote_execution"))
+                ioc_value = "" if summary else (ev.get("path") or ev.get("cmdline") or ev.get("remote")
                              or ev.get("name") or ev.get("value") or finding["title"])
                 if ioc_value and ioc_value not in existing_values:
                     analysis.iocs.append(IOC(

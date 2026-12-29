@@ -463,6 +463,8 @@ isolated low-confidence hits, and calibrate your confidence to the actual eviden
             "plus the key findings and detected attack chains. Your job is to "
             "synthesise them into ONE coherent story of the whole incident.\n\n"
             "Rules:\n"
+            "- Lead with the most serious and best proven activity. Leave out routine "
+            "events such as system starts and updates.\n"
             "- Write 3-6 connected paragraphs telling a single chronological/"
             "causal story, not a list of sections.\n"
             "- MERGE activity that the partial narratives describe separately "

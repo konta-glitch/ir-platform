@@ -1218,6 +1218,7 @@ function ReportView({ incidentId, onBack }) {
                   </summary>
                   <div style={{ marginTop: 10, paddingTop: 10, borderTop: `1px solid ${C.border}`, fontSize: 12, color: C.muted }}>
                     <div style={{ marginBottom: 6 }}>{f.description}</div>
+                    {f.advice && <div style={{ marginBottom: 6, color: C.text }}>How to check: {f.advice}</div>}
                     <div style={{ fontSize: 11, color: C.dim, marginBottom: 6 }}>
                       Category: {f.category}
                     </div>
@@ -1251,7 +1252,7 @@ function ReportView({ incidentId, onBack }) {
                       </span>
                     </div>
                     {(() => {
-                      const skip = ["row_index", "locator", "source_file", "places"];
+                      const skip = ["row_index", "locator", "source_file", "places", "iocs", "data"];
                       const show = v => Array.isArray(v) ? v.map(x => typeof x === "object" ? JSON.stringify(x) : String(x)).join("\n")
                         : typeof v === "object" ? Object.entries(v).map(([a, b]) => `${a}: ${b}`).join("\n") : String(v);
                       const entries = Object.entries(f.evidence || {}).filter(([k, v]) => !skip.includes(k) && v);

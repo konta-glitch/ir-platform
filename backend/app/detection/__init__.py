@@ -42,6 +42,7 @@ from app.detection.network import detect_network
 from app.detection.dns_dga import detect_dns_anomalies
 from app.detection.eventlogs import detect_eventlogs
 from app.detection.sysmon import detect_sysmon
+from app.detection.attack_scripts import detect_attack_scripts
 from app.detection.auth_patterns import detect_auth_patterns
 from app.detection.defender import detect_mplog_events
 from app.detection.persistence import detect_persistence_registry, detect_lnk
@@ -93,6 +94,7 @@ register_route(["searchglobs", "matches", "metadata", "upload"], detect_file_ano
 # same artifact key — auth-pattern analysis runs whenever an eventlog
 # route fires, without replacing detect_eventlogs's own brute-force check.
 register_additional_pass(["evtx", "eventlog", "event", "logon"], detect_auth_patterns)
+register_additional_pass(["evtx", "eventlog", "powershell"], detect_attack_scripts)
 # Hash/IOC reputation runs alongside whichever primary detector handled a
 # hash-bearing artifact (processes, file listings, YARA matches). A hash match
 # is identity-level evidence, so it corroborates the path/content heuristics
@@ -207,6 +209,8 @@ def build_llm_context(detection_result: dict, max_findings: int = 200) -> str:
                 lines.append(f"  Logged: {text[:300]}")
             for tool in ev.get("tools") or []:
                 lines.append(f"  Tool: {tool}")
+            for run in (ev.get("transfers") or [])[:15]:
+                lines.append(f"  Sent: {run}")
 
     if detection_result["total_findings"] > max_findings:
         lines.append(f"\n... and {detection_result['total_findings'] - max_findings} more findings "

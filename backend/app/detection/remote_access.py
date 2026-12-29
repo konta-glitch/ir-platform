@@ -93,8 +93,9 @@ def find_remote_access_tools(structured_data: dict) -> dict[str, dict]:
                         entry["servers"].add(f"{host}:{port}" if port else host)
                     entry["ids"].update(i.lower() for i in _CLIENT_ID.findall(text))
                 if not entry["example"]:
-                    path = next((str(v) for k, v in row.items() if isinstance(v, str)
-                                 and ("\\" in v or "/" in v) and pattern.search(unquote(v))), "")
+                    values = event_content(row).values() if events else (
+                        v for v in row.values() if isinstance(v, str) and ("\\" in v or "/" in v))
+                    path = next((v for v in values if pattern.search(unquote(v))), "")
                     entry["example"] = unquote(path)[:220]
     return found
 
@@ -120,6 +121,9 @@ def remote_access_finding(structured_data: dict) -> dict | None:
             if place["artifact"] not in seen:
                 seen.add(place["artifact"])
                 places.append(place)
+    own_servers = sorted({s.split(":")[0].lower() for s in
+                          found.get("ScreenConnect", {}).get("servers", ())
+                          if not s.split(":")[0].lower().endswith(".screenconnect.com")})
     return {
         "category": "remote_access", "severity": "high" if len(found) >= 3 else "medium",
         "title": f"Several remote-access tools on one host: {', '.join(names)}",
@@ -127,9 +131,14 @@ def remote_access_finding(structured_data: dict) -> dict | None:
             f"{len(names)} different remote-access tools were found: {', '.join(names)}. "
             f"Attackers install a second one to keep access if the first is removed, but a "
             f"managed host can also have several for ordinary reasons. Ask IT which of them "
-            f"are approved, and compare install times and servers. "
-            + " ".join(_NOTES[n] for n in names if n in _NOTES)).strip(),
+            f"are approved, and compare install times and servers."),
+        # Kept apart from the description: a language model took the sentence
+        # about a known campaign for something found on this host.
+        "advice": " ".join(_NOTES[n] for n in names if n in _NOTES)
+                  + (" The ScreenConnect server is not on screenconnect.com, so someone runs it "
+                     "themselves: find out who owns the domain." if own_servers else ""),
         "artifact": "remote_access",
-        "evidence": {"tools": details, "places": places},
+        "evidence": {"tools": details, "places": places,
+                     "iocs": [{"type": "domain", "value": h} for h in own_servers]},
         "score": 75 if len(found) >= 3 else 55, "mitre": "T1219", "occurrences": 1,
     }

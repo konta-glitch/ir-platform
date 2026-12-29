@@ -259,7 +259,7 @@ def test_remote_access_tools_are_collected_with_what_identifies_them():
     screen = next(t for t in f["evidence"]["tools"] if t.startswith("ScreenConnect"))
     assert "relay.example:8041" in screen and "client id 0123456789abcdef" in screen
     assert "installed 2026-04-13 12:50:36" in screen
-    assert "acme,llc_rmm" in str(f["evidence"]["tools"]) and "CVE-2024-57727" in f["description"]
+    assert "acme,llc_rmm" in str(f["evidence"]["tools"]) and "CVE-2024-57727" in f["advice"]
     f["id"] = "F1"
     assign_tiers([f], data)
     assert f["tier"] == "CONFIRMED"
@@ -416,3 +416,118 @@ def test_chain_links_evidence_to_conclusion():
     assert chain["findings_total"] == 63 and chain["findings_shown"] == 14
     assert build_chain(_chain_incident(), show_all=True)["findings_shown"] == 63
     assert build_chain(Incident(id="e", title="Empty"))["nodes"]
+
+
+# ── Defects seen in the third real run ───────────────────────────────────
+# The log held a script that searches browser history for a bookkeeping site and
+# has a Telegram bot in it. The report called it "medium: web request".
+
+_HEADER = {"Provider_Name": "x" * 60, "Provider_Guid": "{" + "0" * 36 + "}", "Version": 1, "Level": 3,
+           "Task": 2, "Opcode": 15, "Keywords": "0x0", "TimeCreated_SystemTime": "2026-05-04 " * 10,
+           "Correlation_ActivityID": "{" + "0" * 200 + "}", "Execution_ProcessID": 1}
+_PS = "evtx_Microsoft-Windows-PowerShell%4Operational"
+_TOKEN = "1234567890:" + "AbCdEfGhIjKlMnOpQrStUvWxYz012345678"
+
+
+def _script(text, block="b1", number=1, path=""):
+    return {**_HEADER, **_event(4104, "Microsoft-Windows-PowerShell", "Microsoft-Windows-PowerShell/Operational"),
+            "ScriptBlockText": text, "ScriptBlockId": block, "MessageNumber": number, "Path": path}
+
+
+def _run(rows, key=_PS):
+    return DetectionEngine().analyze({key: rows})["findings"]
+
+
+def test_script_that_sends_browser_data_out_is_critical():
+    from app.confidence_tiers import assign_tiers
+    from app.event_content import attach_event_content
+    rows = [_script(f'$BOT_TOKEN = "{_TOKEN}" $CHAT_ID = "-1001234567890" $out = "C:\\X" '
+                    "(Get-Item $out).Attributes = 'Hidden','System'", number=2),
+            _script("# Scan Chrome + Edge history files\n$p = 'https?://qbo\\.intuit\\.com'\n",
+                    path=r"C:\Windows\SystemTemp\ScreenConnect\1\abc.ps1")]
+    f, = [x for x in _run(rows) if x["category"] == "malicious_script"]
+    assert f["severity"] == "critical" and "Telegram" in f["title"] and "abc.ps1" in f["title"]
+    found = {(i["type"], i["value"]) for i in f["evidence"]["iocs"]}
+    assert {("telegram_bot_id", "1234567890"), ("telegram_chat_id", "-1001234567890"), ("path", "C:\\X")} <= found
+    assert any("QuickBooks" in d for d in f["evidence"]["what_it_does"])
+    attach_event_content([f], {_PS: rows})
+    assert _TOKEN not in json.dumps(f)              # the secret half stays out
+    assign_tiers([f], {_PS: rows})
+    assert f["tier"] == "LIKELY"
+    from app.services import IncidentService as S
+    a = S.merge_detection_findings(AnalysisResult(summary="", severity="high"), {"findings": [f]})
+    assert {i.type for i in a.iocs} == {"telegram_bot_id", "telegram_chat_id", "path"}
+    assert all(i.malicious for i in a.iocs)
+
+
+@pytest.mark.parametrize("text,severity", [
+    ("$b=$env:LOCALAPPDATA+'\\Google\\Chrome\\User Data\\Default\\Login Data'", "high"),
+    ("Stop-Process -Name netlock -Force; Remove-Item 'C:\\x' -Recurse -Force", "high"),
+    ("$BOT_TOKEN='%s'; Send-Alert 'backup done'" % _TOKEN, "medium"),
+    ("Get-Process | Sort-Object CPU", None),
+    ("Invoke-WebRequest https://quickbooks.intuit.com/download.exe", None),
+    ("Uninstall-RMMAgent; Stop-Process x; Remove-Item y -Force # RMM.Agent # Begin signature block", None)])
+def test_single_traits_are_weighed(text, severity):
+    got = [f["severity"] for f in _run([_script(text)]) if f["category"] == "malicious_script"]
+    assert got == ([severity] if severity else [])
+
+
+def test_event_checks_see_past_the_system_header():
+    svc = {**_HEADER, **_event(7045, "Service Control Manager", "System"), "ServiceName": "Upd",
+           "ImagePath": r"C:\Users\x\AppData\Local\Temp\u.exe", "ServiceType": "user mode service"}
+    f = _run([svc], "evtx_System")[0]
+    assert f["severity"] == "high" and "Upd" in f["description"] and "Provider_Name" not in f["description"]
+    drv = {**svc, "ServiceType": "kernel mode driver", "ImagePath": r"C:\WINDOWS\temp\cpuz\cpuz.sys"}
+    assert _run([drv], "evtx_System")[0]["severity"] == "medium"
+    logons = [{**_HEADER, **_event(4625, "Microsoft-Windows-Security-Auditing", "Security"),
+               "TargetUserName": "bob", "IpAddress": "203.0.113.7"} for _ in range(6)]
+    assert any("203.0.113.7" in f["title"] for f in _run(logons, "evtx_Security"))
+    module = _script("IEX $x; $w.DownloadString($u)", path=r"C:\Program Files\WindowsPowerShell\Modules\A\a.psm1")
+    assert _run([module]) == []
+    assert [f["severity"] for f in _run([_script("IEX $x")])] == ["medium"]
+
+
+def test_defender_housekeeping_is_not_evasion():
+    key = "evtx_Microsoft-Windows-Windows Defender%4Operational"
+    ev = lambda new: {**_event(5007, "Microsoft-Windows-Windows Defender", "Microsoft-Windows-Windows Defender/Operational"),
+                      "New Value": new}
+    assert _run([ev(r"HKLM\SOFTWARE\Microsoft\Windows Defender\IsServiceRunning = 0x1")], key) == []
+    assert _run([ev(r"HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths\C:\H = 0x0")], key)
+
+
+def test_files_run_through_screenconnect_are_listed():
+    ev = lambda text, eid, t: {"event_id": eid, "provider": "ScreenConnect", "channel": "Application",
+                               "timestamp": t, "Data": [text]}
+    sent = "Transferred files with action 'RunSilentElevated':\r\n%s\r\n\r\nVersion: 25.3\r\nExecutable Path: C:\\x\r\n"
+    rows = [ev(sent % "b.ps1", 201, "2026-04-08 10:00:00"), ev(sent % "a_alert.ps1", 201, "2026-04-07 10:00:00"),
+            ev("Executed command of length: 243\r\n", 200, "2026-04-07 10:01:00")]
+    f, = [x for x in _run(rows, "evtx_Application") if x["category"] == "remote_execution"]
+    assert f["severity"] == "high" and f["title"].endswith("a_alert.ps1, b.ps1")
+    assert f["evidence"]["transfers"][0] == "2026-04-07 10:00:00  RunSilentElevated  a_alert.ps1"
+    assert "1 remote command" in f["description"]
+
+
+def test_notes_about_known_campaigns_are_not_given_to_the_model():
+    from app.adversarial_review import _evidence_text
+    from app.detection.remote_access import remote_access_finding
+    f = remote_access_finding({"services": [
+        {"path": r"C:\Program Files\RMM Agent\RMM.Agent.exe"},
+        {"path": r"C:\x\ScreenConnect.ClientService.exe ?e=Access&h=relay.example&p=8041"}]})
+    assert "phishing" in f["advice"] and "themselves" in f["advice"]
+    assert "phishing" not in f["description"] + _evidence_text(f, {})
+    assert f["evidence"]["iocs"] == [{"type": "domain", "value": "relay.example"}]
+
+
+def test_export_of_scripts(tmp_path):
+    from app.export_scripts import export
+    from app.row_store import SqliteRowSource, store_path, write_store
+    sc = {"event_id": 201, "provider": "ScreenConnect", "timestamp": "2026-04-07 10:00:00",
+          "Data": ["Transferred files with action 'RunElevated':\r\na.ps1\r\n"]}
+    data = {_PS: [_script(f"part two '{_TOKEN}' telegram", number=2),
+                  _script("# chrome history\n"), _script("Get-Date", block="b2")],
+            "evtx_Application": [sc]}
+    path = write_store(store_path(tmp_path, "x"), data)
+    text = export(SqliteRowSource(path))
+    assert "a.ps1" in text and "# chrome history\npart two" in text
+    assert "Get-Date" not in text and _TOKEN not in text
+    assert _TOKEN in export(SqliteRowSource(path), with_secrets=True)

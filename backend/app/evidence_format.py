@@ -22,6 +22,10 @@ _CATEGORY_WHY = {
     "malware_signature": "A known-bad byte pattern was found inside the file "
         "itself — independent of where it sits or how it was launched. This is "
         "high-confidence: the file's content matched a malware rule.",
+    "malicious_script": "The script itself was read, not just a keyword in it. What it was "
+        "written to do tells you which accounts and data to protect first.",
+    "remote_execution": "Whoever controls the remote-access server can run anything on this "
+        "host. The file names show what they were after.",
     "remote_access": "Remote-access tools give full control of the host to whoever "
         "runs the server behind them. Each one has to be explained by someone.",
     "malware": "Content or behaviour matched a known malware indicator. Treat "
@@ -120,11 +124,11 @@ _FIELD_LABELS = [
 ]
 
 # Keys we never surface as fields (internal / shown elsewhere / too noisy).
-_SKIP = {"locator", "significance", "places"}
+_SKIP = {"locator", "significance", "places", "iocs"}
 
 # Keys whose values are long/binary and should be marked is_raw=True so the UI
 # can put them behind a "show raw" toggle and the Markdown can fence them.
-_RAW_KEYS = ("event_content", "examples", "tools", "matched_strings", "raw", "raw_row", "hexdump")
+_RAW_KEYS = ("what_it_does", "transfers", "event_content", "examples", "tools", "matched_strings", "raw", "raw_row", "hexdump")
 
 
 def evidence_fields(finding: dict) -> list[tuple[str, str, bool]]:

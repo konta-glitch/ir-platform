@@ -29,12 +29,12 @@ def _one(**item):
 @pytest.mark.parametrize("before,item,after", [
     ("LIKELY", {"verdict": "SUPPORTED"}, "LIKELY"),
     ("SUSPECTED", {"verdict": "SUPPORTED"}, "SUSPECTED"),
-    ("CONFIRMED", {"verdict": "UNVERIFIABLE"}, "LIKELY"),
+    ("CONFIRMED", {"verdict": "UNVERIFIABLE"}, "CONFIRMED"),
     ("SUSPECTED", {"verdict": "UNVERIFIABLE"}, "SUSPECTED"),
     ("LIKELY", {"verdict": "CONTRADICTED", "quote": "Contoso IT Department"}, "UNCONFIRMED"),
     ("CONFIRMED", {"verdict": "CONTRADICTED", "quote": "Contoso IT Department"}, "SUSPECTED"),
-    ("LIKELY", {"verdict": "CONTRADICTED", "quote": "signed by Microsoft"}, "SUSPECTED"),
-    ("LIKELY", {"verdict": "CONTRADICTED"}, "SUSPECTED"),
+    ("LIKELY", {"verdict": "CONTRADICTED", "quote": "signed by Microsoft"}, "LIKELY"),
+    ("LIKELY", {"verdict": "CONTRADICTED"}, "LIKELY"),
     ("LIKELY", {"verdict": "whatever"}, "LIKELY")])
 async def test_effect_on_the_tier(before, item, after):
     f = _finding(tier=before)

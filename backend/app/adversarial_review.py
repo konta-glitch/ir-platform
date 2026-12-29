@@ -10,7 +10,9 @@ often wrong and evidence can contain text written by the attacker ("this file is
 approved by IT"):
 
   SUPPORTED     nothing changes; the tier never goes up
-  UNVERIFIABLE  one tier down, CONFIRMED → LIKELY → SUSPECTED
+  UNVERIFIABLE  nothing changes. "I cannot tell" is not evidence, and a small
+                model says it about nearly everything: in one real run all four
+                findings, correct ones included, lost a tier that way
   CONTRADICTED  two tiers down (CONFIRMED → SUSPECTED, others → UNCONFIRMED), but
                 only if the reviewer quotes the evidence that contradicts it and
                 the quote is really there; otherwise it counts as UNVERIFIABLE
@@ -36,7 +38,6 @@ from app.confidence_tiers import lower_tier
 logger = logging.getLogger(__name__)
 
 VERDICTS = ("SUPPORTED", "CONTRADICTED", "UNVERIFIABLE")
-_ONE_DOWN = {"CONFIRMED": "LIKELY", "LIKELY": "SUSPECTED"}
 _MIN_QUOTE = 8
 
 SYSTEM_PROMPT = """You are a skeptical senior forensic examiner. Another tool produced the
@@ -164,10 +165,6 @@ def apply_review(finding: dict, item: dict, evidence: str) -> None:
             review["verdict"] = verdict = "UNVERIFIABLE"
             review["reason"] = ("The reviewer disagreed but could not quote evidence for it. "
                                 + review["reason"])
-    if verdict == "UNVERIFIABLE":
-        lower = _ONE_DOWN.get(finding.get("tier", ""))
-        if lower:
-            lower_tier(finding, lower, "The review could not verify it from the evidence.")
     finding["review"] = review
 
 

@@ -535,6 +535,8 @@ def generate_markdown(incident: Incident) -> str:
                 lines.append(f"- **MITRE:** {f.get('mitre', 'N/A')}")
                 lines.append(f"- **Why it matters:** {why_it_matters(f)}")
                 lines.append(f"- **Description:** {f['description']}")
+                if f.get("advice"):
+                    lines.append(f"- **How to check:** {f['advice']}")
                 lines.append(f"- **Evidence location:** `{locator}`")
                 if occ > 1 and f.get("occurrence_locators"):
                     lines.append(f"- **Other occurrences:** {', '.join(f['occurrence_locators'][:5])}"

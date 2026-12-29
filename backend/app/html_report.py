@@ -86,7 +86,7 @@ def generate_html(report: dict) -> str:
             "mitre": f.get("mitre", ""),
             "occurrences": f.get("occurrences", 1),
             "score": f.get("score", 0),
-            "why": why_it_matters(f),
+            "why": " ".join(filter(None, [why_it_matters(f), f.get("advice")])),
             "tier": f.get("tier", ""),
             "strength": _plain_strength(f),
             "evidence": [
