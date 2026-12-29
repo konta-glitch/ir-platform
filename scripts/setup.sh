@@ -92,13 +92,13 @@ if [ -f .env ]; then
 fi
 
 if [ "$SKIP_ENV" = false ]; then
-    LM_STUDIO_MODEL="${LM_MODEL:-qwen2.5-coder-14b-instruct-mlx}"
+    LM_STUDIO_MODEL="${LM_MODEL:-qwen/qwen3.6-35b-a3b}"
     if [ -n "$LM_MODEL" ]; then
         ok "Model auto-detected: $LM_STUDIO_MODEL"
     else
         ask "LM Studio model name:"
         read -r LM_STUDIO_MODEL
-        LM_STUDIO_MODEL=${LM_STUDIO_MODEL:-"qwen2.5-coder-14b-instruct-mlx"}
+        LM_STUDIO_MODEL=${LM_STUDIO_MODEL:-"qwen/qwen3.6-35b-a3b"}
     fi
 
     echo ""

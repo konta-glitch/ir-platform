@@ -52,19 +52,22 @@ install_hayabusa() {
     # Hayabusa structures rules under sigma/ (converted) and hayabusa/ (native).
     # We want the sigma/ ones since our engine speaks Sigma.
     local dest="$RULES_DIR/hayabusa"
+    rm -rf "$dest"      # also removes rules that upstream has withdrawn
     mkdir -p "$dest"
 
     local copied=0
     for category in \
         "sigma/builtin" \
-        "sigma/sysmon/process_creation" \
-        "sigma/sysmon/registry" \
-        "sigma/sysmon/network_connection" \
+        "sigma/sysmon" \
         "hayabusa/builtin" \
         "hayabusa/sysmon"
     do
         if [ -d "$TMP/hr/$category" ]; then
-            find "$TMP/hr/$category" -name "*.yml" -exec cp {} "$dest/" \; 2>/dev/null || true
+            # Keep the folders: 1,100 rules exist twice under one name, once for
+            # the Security log and once for Sysmon. Copied into one folder, the
+            # Sysmon version replaced the one that works on every Windows.
+            mkdir -p "$dest/$category"
+            cp -R "$TMP/hr/$category/." "$dest/$category/"
             local n=$(find "$TMP/hr/$category" -name "*.yml" 2>/dev/null | wc -l | tr -d ' ')
             [ "$n" -gt 0 ] && info "  $category: $n rules"
         fi
@@ -78,6 +81,20 @@ install_hayabusa() {
     if [ "$(find "$dest" -name '*.yml' | wc -l)" -eq 0 ]; then
         warn "Standard paths empty, copying all .yml files..."
         find "$TMP/hr" -name "*.yml" -exec cp {} "$dest/" \; 2>/dev/null || true
+    fi
+
+    # What Hayabusa itself leaves out by default: withdrawn rules, and rules its
+    # authors list as noisy or wrong.
+    find "$dest" -type d \( -name deprecated -o -name unsupported -o -name placeholder \) \
+        -prune -exec rm -rf {} +
+    local skip="$TMP/skip_ids"
+    cat "$TMP"/hr/config/exclude_rules.txt "$TMP"/hr/config/noisy_rules.txt 2>/dev/null \
+        | grep -oE '^[0-9a-fA-F-]{36}' > "$skip" || true
+    if [ -s "$skip" ]; then
+        { grep -rlFf "$skip" --include='*.yml' "$dest" || true; } | while IFS= read -r f; do
+            id=$(awk '/^id:/ {print $2; exit}' "$f" | tr -d '\r')
+            if grep -qxF "$id" "$skip"; then rm -f "$f"; fi
+        done
     fi
 
     ok "Hayabusa rules installed to $dest"

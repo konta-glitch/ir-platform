@@ -72,19 +72,24 @@ In LM Studio, go to the Search tab (magnifying glass icon on the left sidebar).
 
 Recommended models for 48GB RAM (pick one):
 
-| Model | Search term | Size | Speed | Quality |
-|-------|------------|------|-------|---------|
-| Qwen2.5-Coder-14B-Instruct (MLX) | `qwen2.5 coder 14b instruct mlx` | ~16GB | ~30 tok/s | Very good |
-| Qwen2.5-14B-Instruct (MLX) | `qwen2.5 14b instruct mlx` | ~16GB | ~30 tok/s | Very good |
-| Mistral-Small-24B-Instruct (GGUF Q4) | `mistral small 24b instruct` | ~16GB | ~20 tok/s | Excellent |
-| Qwen2.5-32B-Instruct (GGUF Q4) | `qwen2.5 32b instruct` | ~22GB | ~15 tok/s | Excellent |
+| Model | Search term | Size | Notes |
+|-------|------------|------|-------|
+| **Qwen3.6-35B-A3B** (MLX 4-bit) | `qwen/qwen3.6-35b-a3b` | ~20GB | Recommended |
+| DeepSeek-R1-0528-Qwen3-8B (MLX 4-bit) | `deepseek/deepseek-r1-0528-qwen3-8b` | ~5GB | For Macs with less memory; about 10x slower here because it always thinks |
 
-Choose MLX format when available — it's optimized for Apple Silicon and faster
-than GGUF on M-series chips. Qwen2.5-Coder-14B is a great starting pick because
-it handles structured JSON output very reliably, which is critical for IR analysis.
+Take Qwen3.6 from the LM Studio catalog, not as a Hugging Face link. Only the
+catalog entry has the switch that turns thinking off, and without it the
+narrative is slow and enforced JSON returns empty answers.
+
+Load it with a limited context, so that Docker keeps enough memory:
+
+```bash
+lms get qwen/qwen3.6-35b-a3b --mlx
+lms load qwen/qwen3.6-35b-a3b -c 65536 --parallel 2
+```
 
 Click the download button next to the model. Wait for download to complete
-(typically 10-15GB, takes a few minutes).
+(about 20GB).
 
 **2.3 Load the model and start the server**
 
@@ -96,7 +101,7 @@ You'll see the **"Local Server"** section at the top.
 1. Click **"+ Load Model"** (blue button, top-right) and select your
    downloaded model from the dropdown
 2. Wait for the model to load — status will change to **READY** with a
-   green badge, showing the model ID (e.g., `qwen2.5-coder-14b-instruct-mlx`)
+   green badge, showing the model ID (e.g., `qwen/qwen3.6-35b-a3b`)
 3. The server auto-starts — you should see **"Status: Running"** at the top
    and a URL like `http://127.0.0.1:1234`
 
@@ -104,7 +109,7 @@ Configure settings in the right panel:
 
 - **Temperature**: 0 (drag slider all the way left — we want deterministic output)
 - **Context Overflow**: "Truncate Middle" (default, good for long forensic data)
-- **Structured Output**: leave off (we handle JSON parsing in code)
+- **Structured Output**: leave off (the platform asks for it per request)
 
 The "Supported endpoints" section shows three API formats. Our platform uses
 the **OpenAI-compatible** format (`/v1/chat/completions`) with automatic
@@ -113,7 +118,7 @@ fallback to the LM Studio REST API v1 format.
 **2.4 Note the model ID**
 
 The model ID is shown in the green "READY" box. In the screenshot example
-it shows `qwen2.5-coder-14b-instruct-mlx`. You need this exact string
+it shows `qwen/qwen3.6-35b-a3b`. You need this exact string
 for the `.env` file. You can also copy it from the terminal:
 
 ```bash
@@ -132,7 +137,7 @@ curl http://localhost:1234/v1/models
 curl http://localhost:1234/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "qwen2.5-coder-14b-instruct-mlx",
+    "model": "qwen/qwen3.6-35b-a3b",
     "messages": [{"role": "user", "content": "Say hello in one word"}],
     "max_tokens": 10
   }'
@@ -247,7 +252,7 @@ Or open in any text editor. Fill in:
 ```env
 # LM Studio — this should work as-is if LM Studio is on default port
 LM_STUDIO_BASE_URL=http://host.docker.internal:1234/v1
-LM_STUDIO_MODEL=qwen2.5-coder-14b-instruct-mlx
+LM_STUDIO_MODEL=qwen/qwen3.6-35b-a3b
 
 # Claude API — paste your API key here
 ANTHROPIC_API_KEY=sk-ant-api03-YOUR_ACTUAL_KEY_HERE
@@ -268,7 +273,7 @@ EXPORT_DIR=/app/exports
 
 - `LM_STUDIO_MODEL` must exactly match the model ID shown in the green
   "READY" box in LM Studio, or from `curl http://localhost:1234/v1/models`.
-  Common examples: `qwen2.5-coder-14b-instruct-mlx`,
+  Common examples: `qwen/qwen3.6-35b-a3b`,
   `qwen2.5-14b-instruct`, or a full path like
   `lmstudio-community/qwen2.5-14b-instruct-GGUF/qwen2.5-14b-instruct-q6_k.gguf`.
 

@@ -125,6 +125,45 @@ Return ONLY a JSON object:
 }"""
 
 
+_NOTE = {"type": "string"}
+# finding_id is free text on purpose. With a list of allowed ids the model puts a
+# real id where it would have invented one, and finding_gates cannot see it.
+NARRATIVE_SCHEMA = {
+    "type": "object",
+    "required": ["attack_narrative", "key_findings", "likely_false_positives",
+                 "threat_assessment", "confidence"],
+    "properties": {
+        "attack_narrative": _NOTE,
+        "key_findings": {"type": "array", "items": {
+            "type": "object",
+            "required": ["finding_id", "why_it_matters", "recommended_action", "assessment"],
+            "properties": {"finding_id": _NOTE, "why_it_matters": _NOTE,
+                           "recommended_action": _NOTE,
+                           "assessment": {"type": "string", "enum": [
+                               "true_positive", "likely_benign", "needs_review"]}}}},
+        "likely_false_positives": {"type": "array", "items": {
+            "type": "object", "required": ["finding_id", "reason"],
+            "properties": {"finding_id": _NOTE, "reason": _NOTE}}},
+        "threat_assessment": _NOTE,
+        "confidence": {"type": "number"},
+    },
+}
+CORRECTION_SCHEMA = {
+    "type": "object", "required": ["corrections"],
+    "properties": {"corrections": {"type": "array", "items": {
+        "type": "object", "required": ["number", "sentence"],
+        "properties": {"number": {"type": "integer"}, "sentence": _NOTE}}}},
+}
+CORRECTION_PROMPT = """You correct sentences of an incident report that claim more than the evidence shows.
+Each sentence comes with the problem. Rewrite only what the problem names. Keep the finding
+ids in [brackets], the names and the rest of the meaning. Add no new facts.
+
+Reply with ONLY a JSON object:
+{"corrections": [{"number": 1, "sentence": "the corrected sentence"}]}
+
+/no_think"""
+
+
 def _strength(finding: dict) -> str:
     """Evidence tier and review outcome, for the narrative prompt."""
     if not finding.get("tier"):
@@ -151,7 +190,8 @@ class LocalAnalyzer:
     async def _call_llm(self, system: str, user: str,
                         temperature: float = 0.1,
                         max_tokens: int = 0,
-                        timeout: float = 0.0) -> str:
+                        timeout: float = 0.0,
+                        schema: dict | None = None) -> str:
         """Call the local LLM via LM Studio (auto-detects API format)."""
         from app.config import get_settings
         settings = get_settings()
@@ -170,6 +210,7 @@ class LocalAnalyzer:
             temperature=temperature,
             max_tokens=max_tokens,
             timeout=timeout,
+            schema=schema,
         )
 
     async def chat_messages(self, messages: list[dict],
@@ -297,7 +338,7 @@ class LocalAnalyzer:
         if not batch_results:
             return {}
         if len(batch_results) == 1:
-            return batch_results[0]
+            return await self._correct_overclaims(batch_results[0], findings)
         merged = self._merge_narrative_batches(batch_results)
         # Optionally fold the per-batch narratives into one coherent incident
         # story. Synthesis is additive: on any failure we keep `merged` (the
@@ -316,7 +357,46 @@ class LocalAnalyzer:
                     merged["synthesized"] = True
             except Exception as e:
                 logger.warning(f"Narrative synthesis failed, keeping sections: {e}")
-        return merged
+        return await self._correct_overclaims(merged, findings)
+
+    async def _correct_overclaims(self, narrative: dict, findings: list[dict]) -> dict:
+        """Let the model reword sentences that claim more than the evidence shows.
+
+        Optional: whatever is still wrong afterwards is labelled by
+        finding_gates.gate_narrative, whether or not this call worked."""
+        from app.finding_gates import overclaims
+        fields = [f for f in ("attack_narrative", "threat_assessment") if narrative.get(f)]
+        wrong = list(dict.fromkeys(
+            pair for f in fields for pair in overclaims(str(narrative[f]), findings)))[:20]
+        if not wrong:
+            return narrative
+        listing = "\n\n".join(f"{n}. {sentence}\nPROBLEM: {problem}"
+                              for n, (sentence, problem) in enumerate(wrong, start=1))
+        try:
+            raw = await self._call_llm(CORRECTION_PROMPT, listing, temperature=0.1,
+                                       timeout=get_settings().narrative_timeout,
+                                       schema=CORRECTION_SCHEMA)
+            answers = self._parse_json(raw).get("corrections") or []
+        except Exception as e:
+            logger.warning(f"Could not correct overstated sentences: {e}")
+            return narrative
+        out, fixed = dict(narrative), 0
+        for item in answers if isinstance(answers, list) else []:
+            number = item.get("number") if isinstance(item, dict) else None
+            new = str(item.get("sentence") or "").strip() if number else ""
+            if not isinstance(number, int) or not 1 <= number <= len(wrong) or not new:
+                continue
+            old = wrong[number - 1][0]
+            # Same citations, similar length, and the problem really gone.
+            if (set(re.findall(r"\b[A-Z]{1,2}\d{4,}\b", new))
+                    != set(re.findall(r"\b[A-Z]{1,2}\d{4,}\b", old))
+                    or len(new) > 2 * len(old) + 80 or overclaims(new, findings)):
+                continue
+            for f in fields:
+                out[f] = str(out[f]).replace(old, new)
+            fixed += 1
+        logger.info(f"Narrative: {len(wrong)} overstated sentence(s), {fixed} reworded")
+        return out
 
     async def _generate_narrative_batch(
         self, findings: list[dict], attack_chains: list[str], context: str,
@@ -393,7 +473,9 @@ Critical guidance to avoid false positives:
   stated as fact. LIKELY needs "likely". SUSPECTED and UNCONFIRMED must be worded as
   open questions, never as what happened — whatever their severity.
 - Reference finding IDs in brackets. Technical but readable. Output ONLY valid JSON.
-- Use only finding IDs from the list below. They are checked."""
+- Use only finding IDs from the list below. They are checked.
+- A script that is set up to send data does not prove that data was sent. Browser history
+  is not credentials. Say "attempted" or "set up to" unless a finding shows the result."""
 
         # Reasoning models otherwise spend the whole token budget "thinking"
         # and never emit the JSON. For the narrative pass (formatting, not deep
@@ -423,7 +505,7 @@ isolated low-confidence hits, and calibrate your confidence to the actual eviden
             )
             raw = await self._call_llm(
                 system, user, temperature=0.2,
-                timeout=_settings.narrative_timeout,
+                timeout=_settings.narrative_timeout, schema=NARRATIVE_SCHEMA,
             )
             result = self._parse_json(raw)
             if result:
@@ -476,7 +558,8 @@ isolated low-confidence hits, and calibrate your confidence to the actual eviden
             "inventing a clean story.\n"
             "- Do NOT introduce findings or facts not present in the inputs.\n"
             "- Keep the certainty of the inputs: do not turn 'likely' or 'suspected' "
-            "into fact.\n"
+            "into fact. A script set up to send data does not prove that data was "
+            "sent, and browser history is not credentials.\n"
             "- After the narrative write a line containing only THREAT ASSESSMENT: and then "
             "one short paragraph: how serious this is, what is still unproven, and what "
             "would settle it. One consistent judgement for the whole incident.\n"

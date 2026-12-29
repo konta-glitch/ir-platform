@@ -2125,7 +2125,7 @@ function CollectorPanel({ onResult }) {
                 if (file) { const dt = new DataTransfer(); dt.items.add(file); const inp = e.currentTarget.querySelector("input"); if (inp) { inp.files = dt.files; inp.dispatchEvent(new Event("change", { bubbles: true })); } }
               }}
             >
-              <input type="file" accept=".zip,.tar.gz,.json,.jsonl,.csv" onChange={upload}
+              <input type="file" accept=".zip,.tar.gz,.json,.jsonl,.csv,.evtx" onChange={upload}
                 style={{ position: "absolute", inset: 0, opacity: 0, cursor: "pointer" }} />
               <div style={{ fontSize: 20, marginBottom: 4 }}>{uploading ? "⏳" : "📂"}</div>
               <div style={{ fontSize: 12, color: C.muted }}>{uploading ? "Processing..." : "Drop or click"}</div>

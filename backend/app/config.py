@@ -101,7 +101,7 @@ class Settings(BaseSettings):
     # ── Disk images ──
     # Most rows read per artifact from a disk image. Hitting a limit is always
     # shown in Data Coverage.
-    image_max_events: int = 100000
+    image_max_events: int = 1000000   # per event log; the oldest are read first
     image_max_rows: int = 20000
 
     class Config:

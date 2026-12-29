@@ -148,7 +148,11 @@ class ImageAnalyzer:
                     elif artifact == "autoruns":
                         results["autoruns"] = self._extract_autoruns(target)
                     elif artifact == "eventlogs":
-                        results["eventlogs"] = self._extract_eventlogs(target)
+                        logs = self._extract_evtx_files(target)
+                        if logs:
+                            results.update(logs)
+                        else:
+                            results["eventlogs"] = self._extract_eventlogs(target)
                     elif artifact == "prefetch":
                         results["prefetch"] = self._extract_prefetch(target)
                     elif artifact == "tasks":
@@ -263,6 +267,33 @@ class ImageAnalyzer:
         except Exception as e:
             self._failed("autoruns", e)
         return autoruns
+
+    def _extract_evtx_files(self, target) -> dict[str, list]:
+        """Every .evtx file of the image, read exactly like one from a ZIP.
+
+        Before, only 23 event ids were read and their fields were joined into
+        one text, so Sigma rules and most detectors had nothing to compare."""
+        from app.collector import _evtx_artifacts, _parse_evtx_bytes
+        out: dict[str, list] = {}
+        folder = target.fs.path("sysvol/windows/system32/winevt/logs")
+        try:
+            files = sorted(p for p in folder.iterdir() if p.name.lower().endswith(".evtx"))
+        except Exception as e:
+            logger.warning(f"event log folder: {e}")
+            return out
+        for path in files:
+            issues: list[str] = []
+            try:
+                with path.open("rb") as fh:
+                    records = _parse_evtx_bytes(fh.read(), self.max_events, issues)
+            except Exception as e:
+                records, issues = [], [f"could not be read: {type(e).__name__}: {e}"]
+            found = _evtx_artifacts(out, path.name, records)
+            for issue in issues:
+                note_limit(self._notes, next(iter(found), path.name), issue)
+            out.update(found)
+        logger.info(f"  Event logs: {len(files)} files, {sum(map(len, out.values()))} events")
+        return out
 
     def _extract_eventlogs(self, target) -> list[dict]:
         events = []

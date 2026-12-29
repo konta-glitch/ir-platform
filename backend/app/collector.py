@@ -84,6 +84,28 @@ def _unique_key(data: dict, key: str, decoded_path: str) -> str:
     return f"{key}_{n}"
 
 
+def _evtx_artifacts(data: dict, decoded_path: str, records: list[dict]) -> dict[str, list]:
+    """{artifact key: events} for one .evtx file, named after the log inside it.
+
+    Detectors and Sigma rules choose their artifact by log name. An exported
+    log is often called "DC01-monday.evtx", and under that name most rules
+    never saw it. A file with events of several logs is split."""
+    stem = PurePosixPath(decoded_path).stem
+    by_log: dict[str, list] = {}
+    for r in records:
+        if r.get("event_id") is not None:
+            by_log.setdefault(str(r.get("channel") or "").replace("/", "%4") or stem, []).append(r)
+    out: dict[str, list] = {}
+    for log, rows in by_log.items():
+        if log.lower() == stem.lower():
+            log = stem
+        else:
+            for r in rows:
+                r["source_file"] = decoded_path
+        out[_unique_key({**data, **out}, f"evtx_{log}", decoded_path)] = rows
+    return out
+
+
 def _parse_evtx_bytes(data: bytes, max_records: int = 0,
                       issues: list[str] | None = None) -> list[dict]:
     """Parse EVTX binary data using dissect.eventlog.
@@ -516,6 +538,16 @@ class CollectorManager:
         elif file_path.name.endswith(".tar.gz") or file_path.suffix == ".gz":
             extracted_data = self._extract_targz(file_path)
             source_type = "tar.gz"
+        elif file_path.suffix.lower() == ".evtx":
+            # Used to be read as text, in which no rule can find anything.
+            issues: list[str] = []
+            extracted_data = _evtx_artifacts({}, file_path.name, _parse_evtx_bytes(
+                file_path.read_bytes(), issues=issues))
+            if not extracted_data:
+                extracted_data["error"] = "No events could be read from this event log. " + "; ".join(issues)
+            for issue in issues:
+                note_limit(extracted_data, file_path.name, issue)
+            source_type = "evtx"
         elif file_path.suffix.lower() in (".json", ".jsonl"):
             extracted_data = self._read_json(file_path)
             source_type = "json"
@@ -852,18 +884,15 @@ class CollectorManager:
                 # The parser returns empty for true template files — cheap — but
                 # we never skip a file that might contain evidence.
                 if lower.endswith(".evtx") and info.file_size > 0:
-                    log_name = PurePosixPath(decoded).stem
                     try:
-                        raw = zf.read(uf)
                         issues: list[str] = []
-                        records = _parse_evtx_bytes(raw, issues=issues)
-                        real = [r for r in records if r.get("event_id") is not None]
-                        key = _unique_key({**data, **evtx_data}, f"evtx_{log_name}", decoded)
+                        found = _evtx_artifacts({**data, **evtx_data}, decoded,
+                                                _parse_evtx_bytes(zf.read(uf), issues=issues))
                         for issue in issues:
-                            note_limit(data, key if real else decoded, issue)
-                        if real:
-                            evtx_data[key] = real
-                            logger.info(f"  EVTX {log_name} ({info.file_size} bytes) → {len(real)} events")
+                            note_limit(data, next(iter(found), decoded), issue)
+                        for key, rows in found.items():
+                            logger.info(f"  EVTX {decoded} ({info.file_size} bytes) → {key}: {len(rows)} events")
+                        evtx_data.update(found)
                     except Exception as e:
                         logger.warning(f"  EVTX parse failed for {uf}: {e}")
                         note_limit(data, decoded, f"could not be read: {e}")
@@ -1117,20 +1146,16 @@ class CollectorManager:
                 continue
 
             if lower.endswith(".evtx"):
-                log_name = PurePosixPath(decoded).stem
                 try:
-                    raw = zf.read(name)
                     issues: list[str] = []
-                    records = _parse_evtx_bytes(raw, issues=issues)
-                    real = [r for r in records if r.get("event_id") is not None]
-                    key = _unique_key(data, f"evtx_{log_name}", decoded)
+                    found = _evtx_artifacts(data, decoded, _parse_evtx_bytes(zf.read(name), issues=issues))
                     for issue in issues:
-                        note_limit(data, key if real else decoded, issue)
-                    if real:
-                        data[key] = real
-                        evtx_count += 1
-                        evtx_events += len(real)
-                        logger.info(f"  EVTX {log_name} ({info.file_size}B) → {len(real)} events")
+                        note_limit(data, next(iter(found), decoded), issue)
+                    evtx_count += bool(found)
+                    for key, rows in found.items():
+                        evtx_events += len(rows)
+                        logger.info(f"  EVTX {decoded} ({info.file_size}B) → {key}: {len(rows)} events")
+                    data.update(found)
                 except Exception as e:
                     logger.warning(f"  EVTX parse failed for {name}: {e}")
                     note_limit(data, decoded, f"could not be read: {e}")

@@ -122,3 +122,66 @@ def test_iocs_must_exist_in_the_evidence():
     notes = ground_analysis(a, r"conn to 45.77.12.9 from C:\Temp\a.exe")
     assert [i.malicious for i in a.iocs] == [True, True, True, False]
     assert a.iocs[3].confidence <= 0.1 and len(a.mitre_techniques) == 1 and len(notes) == 2
+
+
+# ── Overstated sentences (real answers of a local model) ──────────────────
+
+SCRIPT = [{"id": "F0038", "tier": "LIKELY", "category": "malicious_script", "mitre": "T1567"},
+          {"id": "F0025", "tier": "CONFIRMED", "category": "malware_signature", "mitre": "T1219"}]
+
+
+@pytest.mark.parametrize("text", [
+    "This is an incident involving confirmed data exfiltration of financial records.",
+    "The script (qbo2026.ps1) exfiltrated QuickBooks history to a Telegram bot (F0038).",
+    "Its active exfiltration of QBO credentials to a bot is clear [F0038].",
+    "The attacker stole browser passwords.",
+    "The browser history was sent to Telegram.",
+    "The attack is confirmed by [F0038].",
+])
+def test_overstated_sentences_are_found(text):
+    from app.finding_gates import overclaims
+    assert overclaims(text, SCRIPT)
+
+
+@pytest.mark.parametrize("text", [
+    "The script attempted to exfiltrate this data via a Telegram bot [F0038].",
+    "The script is set up to send browser history to Telegram [F0038].",
+    "It is not confirmed that data was sent.",
+    "Network logs would be needed to confirm exfiltration.",
+    "The ScreenConnect client is confirmed [F0025].",
+    "Reset all credentials on this host.",
+])
+def test_careful_sentences_are_left_alone(text):
+    from app.finding_gates import overclaims
+    assert overclaims(text, SCRIPT) == []
+
+
+def test_proven_exfiltration_may_be_stated():
+    from app.finding_gates import overclaims
+    proof = [{"id": "F0001", "tier": "CONFIRMED", "category": "network", "mitre": "T1041"}]
+    assert overclaims("Confirmed data exfiltration [F0001].", proof) == []
+
+
+def test_overstated_sentence_is_labelled_not_removed():
+    out = gate_narrative({"attack_narrative": "It ran. The attacker stole data. It ended."}, SCRIPT)
+    assert out["attack_narrative"].startswith("It ran. The attacker stole data. [Overstated:")
+    assert out["attack_narrative"].endswith("It ended.") and out["overstated_sentences"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer, accepted", [
+    ("The script is set up to send data to a bot [F0038].", True),
+    ("The script exfiltrated the data [F0038].", False),      # still wrong
+    ("The script is set up to send data to a bot.", False),   # lost its citation
+])
+async def test_reworded_sentence_must_pass_the_same_check(answer, accepted):
+    import json
+    from app.local_analyzer import LocalAnalyzer
+    analyzer = LocalAnalyzer.__new__(LocalAnalyzer)
+
+    async def llm(*a, **k):
+        return json.dumps({"corrections": [{"number": 1, "sentence": answer}]})
+    analyzer._call_llm = llm
+    old = "The script exfiltrated data to a bot [F0038]."
+    out = await analyzer._correct_overclaims({"attack_narrative": old}, SCRIPT)
+    assert out["attack_narrative"] == (answer if accepted else old)

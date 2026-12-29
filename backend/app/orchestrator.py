@@ -36,7 +36,7 @@ from app.models import (
     PipelineStats,
     Severity,
 )
-from app.adversarial_review import review_findings
+from app.adversarial_review import REVIEW_SCHEMA, review_findings
 from app.anonymizer import AnonymizationIncomplete, Anonymizer
 from app.confidence_tiers import assign_tiers, recount
 from app.detection.remote_access import remote_access_finding
@@ -239,7 +239,8 @@ class Orchestrator:
                 review_summary = await review_findings(
                     detection_result["findings"], structured_data,
                     ask=lambda system, user: self.local._call_llm(
-                        system, user, timeout=settings.narrative_timeout),
+                        system, user, timeout=settings.narrative_timeout,
+                        schema=REVIEW_SCHEMA),
                     parse=self.local._parse_json,
                     severities=settings.review_severities,
                     batch_size=settings.review_batch_size,

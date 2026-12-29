@@ -30,8 +30,11 @@ majority of process/file/registry/network rules:
     not filter, selection and not filter, 1 of selection*, all of selection*
 """
 
+import base64
+import ipaddress
 import re
 import logging
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +62,21 @@ LOGSOURCE_TO_ARTIFACT = {
     "ps_module": ["powershell", "4103"],
     "security": ["eventlog", "security", "evtx"],
     "system": ["eventlog", "system", "evtx"],
+}
+
+# Which events a category means, for rules that don't name the log themselves
+# (SigmaHQ and our own; the Hayabusa set names it in every rule).
+_SYSMON = "microsoft-windows-sysmon/operational"
+_PSH = "microsoft-windows-powershell/operational"
+CATEGORY_EVENTS = {
+    "process_creation": {_SYSMON: {1}, "security": {4688}},
+    "network_connection": {_SYSMON: {3}}, "driver_load": {_SYSMON: {6}},
+    "image_load": {_SYSMON: {7}}, "create_remote_thread": {_SYSMON: {8}},
+    "process_access": {_SYSMON: {10}}, "file_event": {_SYSMON: {11}},
+    "registry_add": {_SYSMON: {12}}, "registry_delete": {_SYSMON: {12}},
+    "registry_set": {_SYSMON: {13}}, "registry_event": {_SYSMON: {12, 13, 14}},
+    "pipe_created": {_SYSMON: {17, 18}}, "dns_query": {_SYSMON: {22}},
+    "ps_script": {_PSH: {4104}}, "ps_module": {_PSH: {4103}},
 }
 
 # Common Sigma field → our parsed field name variations
@@ -96,6 +114,190 @@ FIELD_ALIASES = {
 }
 
 
+@lru_cache(maxsize=50_000)
+def _sigma_value(value: str):
+    """A Sigma value: plain text, or a pattern when it has wildcards (* and ?).
+    A backslash before *, ? or another backslash takes away its meaning."""
+    parts, plain, i, wild = [], "", 0, False
+    while i < len(value):
+        c = value[i]
+        if c == "\\" and value[i + 1:i + 2] in ("*", "?", "\\") and value[i + 1:]:
+            c, i = value[i + 1], i + 1
+            plain += c
+            parts.append(re.escape(c.replace("\\", "/")))
+        elif c in "*?":
+            wild = True
+            parts.append(".*" if c == "*" else ".")
+        else:
+            plain += c
+            parts.append(re.escape(c.replace("\\", "/")))
+        i += 1
+    return "".join(parts) if wild else None, plain
+
+
+def _norm(text: str) -> str:
+    """Lower case, and one kind of slash, so C:\\x and C:/x are the same path."""
+    return text.lower().replace("\\", "/")
+
+
+class _Event:
+    """One event, with every looked-up field prepared once for all rules."""
+    __slots__ = ("row", "_lower", "_fields", "_text")
+
+    def __init__(self, row: dict):
+        self.row, self._lower, self._fields, self._text = row, None, {}, None
+
+    def field(self, name: str) -> tuple | None:
+        """(value as text, the same normalised), or None when absent."""
+        if name not in self._fields:
+            value = self._find(name)
+            text = None if value is None else str(value)
+            self._fields[name] = None if text is None else (text, _norm(text))
+        return self._fields[name]
+
+    def _find(self, name: str):
+        row = self.row
+        if name in row:
+            return row[name]
+        for alias in FIELD_ALIASES.get(name, ()):
+            if alias in row:
+                return row[alias]
+        if self._lower is None:
+            self._lower = {}
+            for k, v in row.items():
+                self._lower.setdefault(str(k).lower(), v)
+        if name.lower() in self._lower:
+            return self._lower[name.lower()]
+        # For process rules, fall back to the whole row for these fields.
+        return str(row) if name in ("CommandLine", "Image", "ScriptBlockText") else None
+
+    def text(self) -> tuple:
+        if self._text is None:
+            joined = " ".join(str(v) for v in self.row.values())
+            self._text = (joined, _norm(joined))
+        return self._text
+
+
+def _selection_test(selection):
+    """selection -> function(event) -> bool."""
+    if isinstance(selection, list):         # any of them
+        tests = [_selection_test(s) for s in selection]
+        return lambda e: any(t(e) for t in tests)
+    if isinstance(selection, dict):         # all fields
+        tests = [_field_test(spec, expected) for spec, expected in selection.items()]
+        return lambda e: all(t(e) for t in tests)
+    if isinstance(selection, str):          # a keyword, anywhere in the event
+        test = _value_test(selection, ("contains",))
+        return lambda e: test(*e.text())
+    return lambda e: False
+
+
+def _field_test(spec: str, expected):
+    name, *modifiers = spec.split("|")
+    unknown = set(modifiers) - _MODIFIERS
+    if unknown:
+        # Ignoring one makes the test false, and inside "not filter" that means
+        # an alarm for every event. Better to say the rule is off.
+        raise ValueError(f"modifier not supported: {', '.join(sorted(unknown))}")
+    values = expected if isinstance(expected, list) else [expected]
+    if "fieldref" in modifiers:             # compare with another field
+        def same(event):
+            found, other = event.field(name), event.field(str(expected))
+            if not found or not other or not other[1]:
+                return False
+            if "endswith" in modifiers:
+                return found[1].endswith(other[1])
+            if "startswith" in modifiers:
+                return found[1].startswith(other[1])
+            return other[1] in found[1] if "contains" in modifiers else found[1] == other[1]
+        return same
+    tests = [_value_test(str(v), modifiers) for v in values if v is not None]
+    absent = any(v is None for v in values)     # "Field: null" = absent or empty
+    combine = all if "all" in modifiers else any
+
+    def test(event):
+        found = event.field(name)
+        if found is None or found[0] == "":
+            if absent:
+                return True
+            if found is None:
+                return False
+        return combine([t(*found) for t in tests]) if tests else False
+    return test
+
+
+def _value_test(expected: str, modifiers):
+    """One expected value -> function(text, normalised text) -> bool."""
+    if "re" in modifiers:
+        try:
+            search = re.compile(expected, re.IGNORECASE).search
+        except re.error:
+            return lambda text, norm: False
+        return lambda text, norm: search(text) is not None
+    if "base64offset" in modifiers:
+        # The text can start at any of three positions inside a Base64 string.
+        raw = expected.encode("utf-16-le" if {"wide", "utf16le"} & set(modifiers) else "utf-8")
+        forms = [base64.b64encode(b" " * n + raw).decode()[(0, 2, 3)[n]:
+                 (None, -3, -2)[(len(raw) + n) % 3]] for n in range(3)]
+        return lambda text, norm: any(f in text for f in forms)
+    if "cidr" in modifiers:
+        try:
+            network = ipaddress.ip_network(expected.strip(), strict=False)
+        except ValueError:
+            return lambda text, norm: False
+        return lambda text, norm: _in_network(text, network)
+
+    pattern, plain = _sigma_value(expected)
+    contains, starts, ends = ("contains" in modifiers, "startswith" in modifiers, "endswith" in modifiers)
+    dash = "windash" in modifiers           # -x, /x and –x are the same switch
+    if pattern is not None:
+        if dash:
+            pattern = re.sub(r"(?<=\\ )(?:\\-|/|\u2013|\u2014)", "[-/\u2013\u2014]", pattern)
+        find = re.compile(("" if contains or ends else r"\A") + "(?:" + pattern + ")"
+                          + ("" if contains or starts else r"\Z"), re.I | re.S).search
+        return lambda text, norm: find(norm) is not None
+    want = _norm(plain)
+    if dash:
+        want = _DASHES.sub("-", want)
+        if contains:
+            return lambda text, norm: want in _DASHES.sub("-", norm)
+        if ends:
+            return lambda text, norm: _DASHES.sub("-", norm).endswith(want)
+    if contains:
+        return lambda text, norm: want in norm
+    if starts:
+        return lambda text, norm: norm.startswith(want)
+    if ends:
+        return lambda text, norm: norm.endswith(want)
+    try:
+        number = float(plain)               # EventID: 4688 matches "4688"
+    except ValueError:
+        return lambda text, norm: norm == want
+
+    def equals(text, norm):
+        if norm == want:
+            return True
+        try:
+            return float(text) == number
+        except ValueError:
+            return False
+    return equals
+
+
+_MODIFIERS = {"contains", "startswith", "endswith", "all", "re", "i", "m", "s", "cidr", "windash", "fieldref",
+              "base64offset", "wide", "utf16le"}
+_DASHES = re.compile("[/\u2013\u2014]")
+
+
+def _in_network(text: str, network) -> bool:
+    try:
+        address = ipaddress.ip_address(text.strip())
+    except ValueError:
+        return False
+    address = getattr(address, "ipv4_mapped", None) or address
+    return address.version == network.version and address in network
+
+
 class SigmaRule:
     """A parsed Sigma rule ready for matching."""
 
@@ -121,6 +323,7 @@ class SigmaRule:
             self.detection = {}
         self.condition = self.detection.get("condition", "")
         self._required_fields = None  # lazily computed + cached
+        self._program = None          # the same
 
         # Aggregation rules (Sigma "near"/correlation syntax) use a pipe to a
         # count/sum/etc. over a GROUP, e.g.
@@ -137,6 +340,8 @@ class SigmaRule:
                       self.condition, re.IGNORECASE)
         )
 
+        self.log_events = self._log_events()
+
         # Extract MITRE technique from tags
         self.mitre = ""
         for tag in self.tags:
@@ -144,6 +349,31 @@ class SigmaRule:
             if m:
                 self.mitre = f"T{m.group(1)}"
                 break
+
+    def _log_events(self) -> dict | None:
+        """{log name: event ids, or None for all} this rule can match, or None
+        when it does not say. Read only from a selection that must be true for
+        the whole rule, so leaving other events out cannot lose a match."""
+        first = re.match(r"\s*(\w+)\s*(?:$|and\b)", self.condition, re.I)
+        base = self.detection.get(first.group(1)) if first else None
+        if (isinstance(base, dict) and base.get("Channel")
+                and not re.search(r"\bor\b", re.sub(r"\([^()]*\)", "", self.condition), re.I)):
+            def listed(value):
+                return value if isinstance(value, list) else [value]
+            try:
+                ids = {int(i) for i in listed(base["EventID"])} if "EventID" in base else None
+            except (TypeError, ValueError):
+                ids = None
+            return {str(c).lower(): ids for c in listed(base["Channel"])}
+        return CATEGORY_EVENTS.get(self.category)
+
+    def applies_to_event(self, artifact_key: str, log: str, event_id: int | None) -> bool:
+        """Does this rule concern this event? Decided by the log and event id
+        written in the record, not by what the file happens to be called."""
+        if self.log_events is not None:
+            ids = self.log_events.get(log, ())
+            return ids is None or event_id in ids
+        return self.applies_to_artifact(artifact_key) or self.applies_to_artifact(log)
 
     def applies_to_artifact(self, artifact_key: str) -> bool:
         """Check if this rule's logsource matches the artifact type."""
@@ -222,24 +452,61 @@ class SigmaRule:
         """Evaluate this rule's detection logic against a single row."""
         if not isinstance(row, dict):
             return False
-
-        row_fields = {str(k).lower() for k in row.keys()}
-
-        # Fast pre-filter (shared with the engine's per-row gate): if the row
-        # can't possibly satisfy this rule's field requirements, skip the
-        # expensive selection/condition evaluation.
-        if not self.could_match_fields(row_fields):
+        # Fast pre-filter (shared with the engine's per-row gate).
+        if not self.could_match_fields({str(k).lower() for k in row}):
             return False
+        return self.matches(_Event(row))
 
-        # Evaluate each named selection block
-        selection_results = {}
-        for sel_name, sel_value in self.detection.items():
-            if sel_name == "condition":
-                continue
-            selection_results[sel_name] = self._eval_selection(sel_value, row)
+    def matches(self, event: "_Event") -> bool:
+        """The rule's logic, for an event that passed could_match_fields().
+        Selections are evaluated only when the condition needs them."""
+        if self._program is None:
+            self._program = self._compile()
+        code, tests = self._program
+        if code is None:
+            return False
+        known: dict[int, bool] = {}
 
-        # Evaluate the condition expression
-        return self._eval_condition(self.condition, selection_results)
+        def S(i: int) -> bool:
+            if i not in known:
+                known[i] = tests[i](event)
+            return known[i]
+
+        return bool(eval(code, {"__builtins__": {}, "S": S}))
+
+    def _compile(self) -> tuple:
+        """(condition as code, one test per selection). Done once per rule:
+        doing this work again for every event took hours on a large log."""
+        names = [n for n in self.detection if n != "condition"]
+        try:
+            tests = [_selection_test(self.detection[n]) for n in names]
+        except ValueError as exc:
+            logger.debug(f"Sigma rule is off: {self.title}: {exc}")
+            return None, []
+        index = {n.lower(): i for i, n in enumerate(names)}
+
+        def quantifier(match):
+            pattern = match.group(2).strip().rstrip("*")
+            chosen = [i for n, i in index.items() if pattern == "them" or n.startswith(pattern)]
+            word = " and " if match.group(1) == "all" else " or "
+            return "(" + word.join(f"S({i})" for i in chosen) + ")" if chosen else "False"
+
+        # Quantifiers first, so that they work inside parentheses and next to
+        # and/or/not ('selection and ( all of child_* )').
+        expr = re.sub(r"\b(1|any|all)\s+of\s+([a-z0-9_*]+)", quantifier, self.condition.strip().lower())
+        expr = re.sub(r"\b[a-z_][\w-]*\b(?!\()", lambda m: (
+            f"S({index[m.group()]})" if m.group() in index else m.group()), expr)
+        # FAIL CLOSED: an unresolved name or unknown construct used to fall back
+        # to "any selection matched", which made false positives.
+        rest = re.sub(r"S\(\d+\)|\bFalse\b|\b(?:and|or|not)\b|[\s()]", "", expr)
+        try:
+            if not expr.strip() or rest:
+                raise ValueError(rest or "empty")
+            return compile(expr.strip(), "<sigma condition>", "eval"), tests
+        except (ValueError, SyntaxError) as exc:
+            logger.debug(f"Sigma condition not understood, rule is off: {self.title}: "
+                         f"{self.condition!r} ({exc})")
+            return None, tests
 
     @staticmethod
     def _has_aliased_field(req: set, row_fields: set) -> bool:
@@ -256,169 +523,6 @@ class SigmaRule:
             if aliases & row_fields:
                 return True
         return False
-
-    def _eval_selection(self, selection: Any, row: dict) -> bool:
-        """Evaluate a single selection block against a row."""
-        if isinstance(selection, list):
-            # List of dicts/values = OR
-            return any(self._eval_selection(item, row) for item in selection)
-
-        if isinstance(selection, dict):
-            # Dict = AND across all field matches
-            for field_spec, expected in selection.items():
-                if not self._match_field(field_spec, expected, row):
-                    return False
-            return True
-
-        return False
-
-    def _match_field(self, field_spec: str, expected: Any, row: dict) -> bool:
-        """Match a single field spec (with modifiers) against the row."""
-        # Parse field|modifier syntax
-        parts = field_spec.split("|")
-        field_name = parts[0]
-        modifiers = parts[1:] if len(parts) > 1 else []
-
-        # Get actual value from row (try aliases)
-        actual = self._get_field_value(field_name, field_spec, row)
-
-        # Null check: "Field: null" means field should be absent/empty
-        if expected is None:
-            return actual is None or actual == ""
-
-        if actual is None:
-            return False
-        actual_str = str(actual)
-
-        # Handle list of expected values (OR, unless 'all' modifier)
-        if isinstance(expected, list):
-            if "all" in modifiers:
-                return all(self._apply_modifier(actual_str, str(e), modifiers) for e in expected)
-            return any(self._apply_modifier(actual_str, str(e), modifiers) for e in expected)
-
-        return self._apply_modifier(actual_str, str(expected), modifiers)
-
-    @staticmethod
-    def _path_norm(s: str) -> str:
-        """Normalize backslashes to forward slashes for path matching."""
-        return s.replace("\\", "/")
-
-    def _apply_modifier(self, actual: str, expected: str, modifiers: list) -> bool:
-        """Apply Sigma field modifiers."""
-        actual_l = actual.lower()
-        expected_l = expected.lower()
-
-        if "contains" in modifiers:
-            if "windash" in modifiers:
-                # windash: treat - / – as interchangeable dash variants
-                norm_actual = re.sub(r"[/–—]", "-", actual_l)
-                norm_expected = re.sub(r"[/–—]", "-", expected_l)
-                return norm_expected in norm_actual
-            # Normalize path separators so \ and / both match
-            return self._path_norm(expected_l) in self._path_norm(actual_l)
-        if "startswith" in modifiers:
-            return self._path_norm(actual_l).startswith(self._path_norm(expected_l))
-        if "endswith" in modifiers:
-            return self._path_norm(actual_l).endswith(self._path_norm(expected_l))
-        if "re" in modifiers:
-            try:
-                return bool(re.search(expected, actual, re.IGNORECASE))
-            except re.error:
-                return False
-        if "cidr" in modifiers:
-            # Basic CIDR — just check IP prefix match
-            prefix = expected.split("/")[0].rsplit(".", 1)[0]
-            return actual.startswith(prefix)
-        # Default: equals (case-insensitive). Handle numeric comparison.
-        if actual_l == expected_l:
-            return True
-        # Numeric equality (EventID: 4688 matches "4688")
-        try:
-            return float(actual) == float(expected)
-        except (ValueError, TypeError):
-            return False
-
-    def _get_field_value(self, field_name: str, full_spec: str, row: dict):
-        """Get a field value from the row, trying known aliases."""
-        # Direct match
-        if field_name in row:
-            return row[field_name]
-
-        # Try aliases
-        aliases = FIELD_ALIASES.get(field_name, [])
-        for alias in aliases:
-            if alias in row:
-                return row[alias]
-
-        # Case-insensitive search
-        field_lower = field_name.lower()
-        for k, v in row.items():
-            if k.lower() == field_lower:
-                return v
-
-        # For process rules, fall back to searching the whole row string
-        # for CommandLine/Image style fields
-        if field_name in ("CommandLine", "Image", "ScriptBlockText"):
-            return str(row)
-
-        return None
-
-    def _eval_condition(self, condition: str, results: dict) -> bool:
-        """Evaluate a Sigma condition expression.
-
-        Handles 'X of pattern*' both as a whole condition AND as a
-        sub-expression inside a larger boolean (e.g.
-        'selection_parent and ( all of selection_child_* )'). Earlier this
-        only handled the whole-condition case; a compound condition fell
-        through to a permissive 'any selection matched' fallback, which
-        produced false positives (Mint Sandstorm matching lsass, etc.).
-        """
-        if not condition:
-            return False
-
-        cond = condition.strip().lower()
-
-        # Replace every "N of pattern*" / "all of them" quantifier with its
-        # concrete True/False BEFORE building the boolean expression, so they
-        # work inside parentheses and alongside and/or/not.
-        def resolve_quantifier(match):
-            qty = match.group(1)           # '1', 'any', or 'all'
-            pattern = match.group(2).strip().rstrip("*")
-            if pattern == "them":
-                vals = list(results.values())
-            else:
-                vals = [v for k, v in results.items() if k.startswith(pattern)]
-            if not vals:
-                return "False"
-            if qty in ("1", "any"):
-                return str(any(vals))
-            return str(all(vals))  # 'all'
-
-        # e.g. "all of selection_special_child_*" or "1 of selection*"
-        cond = re.sub(r"\b(1|any|all)\s+of\s+([a-z0-9_*]+)",
-                      resolve_quantifier, cond)
-
-        # Replace remaining selection names with their boolean results
-        # (longest first to avoid partial-name clobbering).
-        expr = cond
-        for name in sorted(results.keys(), key=len, reverse=True):
-            expr = re.sub(rf"\b{re.escape(name.lower())}\b",
-                         str(results[name]), expr)
-
-        # Safety: only allow boolean tokens now. If anything else remains
-        # (an unresolved selection name, an unknown construct), FAIL CLOSED
-        # (return False) rather than the old permissive any()-match, which
-        # turned unparseable conditions into false positives.
-        allowed = re.compile(r"^[\s()TrueFalsenotandor]+$")
-        if not allowed.match(expr):
-            logger.debug(f"Sigma condition not fully resolved, failing closed: "
-                         f"{condition!r} -> {expr!r}")
-            return False
-
-        try:
-            return bool(eval(expr, {"__builtins__": {}}, {"True": True, "False": False}))
-        except Exception:
-            return False
 
 
 class SigmaEngine:
@@ -551,12 +655,38 @@ class SigmaEngine:
             key_lower = key.lower()
 
             # Skip bulk metadata artifacts (covered by detection engine)
-            if any(b in key_lower for b in BULK_SKIP):
+            if any(b in key_lower for b in BULK_SKIP) and not key_lower.startswith("evtx"):
                 logger.info(f"Sigma: {key} ({len(rows)} rows) scanned by detection engine, not Sigma")
                 continue
 
-            applicable = [r for r in self.rules if r.applies_to_artifact(key)]
-            if not applicable:
+            by_name = [r for r in self.rules if r.applies_to_artifact(key)]
+            by_event: dict[tuple, list] = {}
+            by_shape: dict[tuple, list] = {}
+
+            def candidates(row: dict) -> list:
+                """rules_for(row) that also have the fields they need."""
+                rules = rules_for(row)
+                shape = (id(rules), frozenset(row))
+                if shape not in by_shape:
+                    fields = {str(k).lower() for k in row}
+                    by_shape[shape] = [r for r in rules if r.could_match_fields(fields)]
+                return by_shape[shape]
+
+            def rules_for(row: dict) -> list:
+                log = str(row.get("channel") or row.get("Channel") or "").lower()
+                if not log:
+                    return by_name
+                try:
+                    eid = int(row.get("event_id") or row.get("EventID") or 0)
+                except (TypeError, ValueError):
+                    eid = None
+                if (log, eid) not in by_event:
+                    by_event[log, eid] = [r for r in self.rules if r.applies_to_event(key, log, eid)]
+                return by_event[log, eid]
+
+            applicable = by_name or next(
+                (found for r in rows[:200] if isinstance(r, dict) and (found := rules_for(r))), [])
+            if not applicable and not any(isinstance(r, dict) and rules_for(r) for r in rows):
                 continue
 
             # Scan ALL rows — no sampling. Safety valve only if explicitly set.
@@ -570,25 +700,19 @@ class SigmaEngine:
 
             # Iterate rows in outer loop (each row tested against all rules),
             # so we touch each row once and can early-exit per rule via counts.
-            # PERF: compute the row's field-name set ONCE here and reuse it for
-            # every rule's cheap pre-filter, instead of recomputing it inside
-            # each match_row() call. At ~3k rules x thousands of rows this turns
-            # millions of redundant set-builds into one per row. Logic is
-            # unchanged: could_match_fields() is the same gate match_row() uses.
+            # PERF: which rules can concern an event is worked out once per kind
+            # of event (log, id, fields present), not for every row.
             rule_match_counts = {}
             for idx, row in enumerate(scan_rows):
                 if not isinstance(row, dict):
                     continue
-                row_fields = {str(k).lower() for k in row.keys()}
-                for rule in applicable:
+                event = _Event(row)
+                for rule in candidates(row):
                     rid = id(rule)
                     count = rule_match_counts.get(rid, 0)
                     if count > max_matches_per_rule:
                         continue  # already have enough samples from this rule
-                    # Cheap field-presence gate before the expensive eval.
-                    if not rule.could_match_fields(row_fields):
-                        continue
-                    if rule.match_row(row):
+                    if rule.matches(event):
                         rule_match_counts[rid] = count + 1
                         if count < max_matches_per_rule:
                             findings.append({

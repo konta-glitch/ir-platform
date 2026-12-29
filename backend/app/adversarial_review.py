@@ -68,6 +68,20 @@ Reply with ONLY a JSON object:
 /no_think"""
 
 
+REVIEW_SCHEMA = {
+    "type": "object", "required": ["reviews"],
+    "properties": {"reviews": {"type": "array", "items": {
+        "type": "object",
+        "required": ["finding_id", "verdict", "innocent_explanation", "reason", "quote",
+                     "check_next"],
+        "properties": {"finding_id": {"type": "string"},
+                       "verdict": {"type": "string", "enum": list(VERDICTS)},
+                       "innocent_explanation": {"type": "string"},
+                       "reason": {"type": "string"}, "quote": {"type": "string"},
+                       "check_next": {"type": "string"}}}}},
+}
+
+
 def _evidence_text(finding: dict, structured_data: dict, by_id: dict | None = None) -> str:
     ev = finding.get("evidence") or {}
     rows = structured_data.get(finding.get("artifact", ""))

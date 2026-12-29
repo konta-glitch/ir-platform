@@ -231,7 +231,7 @@ async def list_collections():
     collections_dir.mkdir(parents=True, exist_ok=True)
     files = []
     for f in sorted(collections_dir.iterdir()):
-        if f.is_file() and f.suffix.lower() in ('.zip', '.tar', '.gz', '.json', '.jsonl'):
+        if f.is_file() and f.suffix.lower() in ('.zip', '.tar', '.gz', '.json', '.jsonl', '.evtx'):
             files.append({
                 "filename": f.name,
                 "path": str(f),

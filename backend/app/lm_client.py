@@ -37,6 +37,18 @@ def is_looping(text: str) -> bool:
     return any(tail[p:] == tail[:-p] for p in range(1, _LOOP_MAX_PERIOD + 1))
 
 
+def wants_no_thinking(messages: list[dict]) -> bool:
+    """True when a system prompt ends with /no_think.
+
+    Qwen3 obeyed that text itself. Newer models (Qwen3.6 and later) ignore it
+    and need a request setting instead. LM Studio obeys it only for models from
+    its own catalog (qwen/qwen3.6-35b-a3b), not for a bare Hugging Face download,
+    and ignores chat_template_kwargs."""
+    return any(m.get("role") == "system"
+               and str(m.get("content") or "").rstrip().endswith("/no_think")
+               for m in messages)
+
+
 class LMStudioClient:
     """Unified client for LM Studio, auto-detects API format."""
 
@@ -165,6 +177,7 @@ class LMStudioClient:
         timeout: float = 300.0,
         tools: list[dict] | None = None,
         allow_truncation: bool = True,
+        schema: dict | None = None,
     ) -> str:
         """
         Send a chat completion request to LM Studio.
@@ -177,6 +190,10 @@ class LMStudioClient:
 
         With allow_truncation=False a prompt that does not fit raises instead of
         being shortened — for callers that must know the model saw all of it.
+
+        `schema` (JSON Schema) makes the server refuse anything but matching JSON.
+        It is sent only with /no_think: enforced from the first token, it leaves a
+        thinking model no room to think, and LM Studio then returns nothing.
         """
         await self._detect_api()
         active_messages = messages
@@ -221,6 +238,11 @@ class LMStudioClient:
                 "temperature": temperature,
                 "max_tokens": max_tokens,
             }
+            if wants_no_thinking(messages):
+                payload["reasoning_effort"] = "none"
+                if schema:
+                    payload["response_format"] = {"type": "json_schema", "json_schema": {
+                        "name": "answer", "strict": True, "schema": schema}}
             if tools:
                 payload["tools"] = tools
                 payload["tool_choice"] = "auto"
@@ -262,6 +284,13 @@ class LMStudioClient:
                         ) else str(body.get("error", body))
                     except Exception:
                         err_msg = resp.text[:300]
+
+                    if schema and any(kw in err_msg.lower() for kw in
+                                      ("response_format", "json_schema", "grammar")):
+                        logger.warning(f"The server cannot enforce JSON ({err_msg[:200]}); "
+                                       "asking again without it.")
+                        schema = None
+                        continue
 
                     context_related = any(
                         kw in err_msg.lower()

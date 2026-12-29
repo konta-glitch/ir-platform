@@ -13,6 +13,7 @@ The implementation is our own.
 
   check_verdict / finalize_verdict  — the agent's final verdict
   unknown_ids / mark_unknown_ids    — finding ids that do not exist
+  overclaims / mark_overclaims      — sentences that say more than the evidence
   gate_narrative                    — the LLM-written attack narrative
   ground_analysis                   — IOCs and techniques from the LLM analysis
   timeline_from_findings            — event times, taken from the evidence only
@@ -70,6 +71,82 @@ def mark_unknown_ids(text: str, known: Iterable[str]) -> str:
     return _ID_RE.sub(
         lambda m: m.group() if m.group() in known
         else f"{m.group()} (no such finding)", text or "")
+
+
+# ── Overstated sentences ──────────────────────────────────────────────────
+
+_SENTENCE = re.compile(r"[^\n]+?(?:[.!?](?=[\s\"')*]|$)|(?=\n|$))")
+_DATA_LEFT = r"(?:exfiltrat\w*|data theft|stolen|theft of)"
+_SURE = r"(?:confirm(?:s|ed|ing)?|(?:well[- ])?prove[ns]?|proven|definitive(?:ly)?|established|undeniabl[ey])"
+# "confirmed data exfiltration", "the exfiltration is well-proven"
+_SURE_LEFT = re.compile(rf"\b{_SURE}\b[^.;]{{0,60}}\b{_DATA_LEFT}|\b{_DATA_LEFT}\b[^.;]{{0,60}}\b{_SURE}\b", re.I)
+# "exfiltrated", "stole", "sent the data to": told as something that happened
+_DID_LEAVE = re.compile(
+    r"\b(?:exfiltrated|stole|stolen|(?:active|successful|ongoing)(?:ly)? exfiltrat\w+|"
+    r"(?:sent|uploaded|transmitted|leaked)\b[^.;]{0,50}\b(?:data|history|credentials|passwords|records)|"
+    r"(?:data|history|credentials|passwords|records)\b[^.;]{0,40}\b(?:was|were|been) "
+    r"(?:sent|uploaded|transmitted|leaked))\b", re.I)
+_SECRETS = re.compile(r"\b(?:credentials?|passwords?|session tokens?)\b", re.I)
+_TAKEN = re.compile(rf"\b(?:{_DATA_LEFT}|steal\w*|stole|harvest\w*|compromised)\b", re.I)
+_CERTAIN = re.compile(rf"\b{_SURE}\b", re.I)
+_HEDGED = re.compile(
+    r"\b(?:attempt\w*|tr(?:y|ies|ied)|could|may|might|would|likely|possibl[ey]|potential\w*|"
+    r"probabl[ey]|suspected|suggest\w*|designed|intended|configured|set up|capable|able to|aim\w*|"
+    r"whether|if|unproven|unclear|risk)\b", re.I)
+_DENIED = re.compile(
+    r"\b(?:not|no|never|cannot|without|unconfirmed|unproven|(?:to|would|could|must|should) "
+    r"(?:\w+ )?(?:confirm|prove))\b|n't\b", re.I)
+_LEFT_IDS = ("T1041", "T1048", "T1567", "T1020", "T1537")
+_SECRET_IDS = ("T1003", "T1110", "T1539", "T1552", "T1555", "T1558")
+
+
+def _proved(findings: list[dict], techniques: tuple[str, ...]) -> bool:
+    """A CONFIRMED finding of one of these techniques. Not a script finding: its
+    text shows what a script was written to do, never that it worked."""
+    return any(f.get("tier") == "CONFIRMED" and f.get("category") != "malicious_script"
+               and str(f.get("mitre") or "").startswith(techniques) for f in findings)
+
+
+def overclaims(text: str, findings: list[dict]) -> list[tuple[str, str]]:
+    """(sentence, problem) for sentences that claim more than the findings show.
+
+    Looks only for the claims seen on real cases: data that is said to have left,
+    credentials said to be taken, and "confirmed" about a finding that is not.
+    Findings without tiers (older incidents) are not judged."""
+    if not any(f.get("tier") for f in findings):
+        return []
+    tiers = {f.get("id"): f.get("tier") for f in findings}
+    left, secrets = _proved(findings, _LEFT_IDS), _proved(findings, _SECRET_IDS)
+    out = []
+    for match in _SENTENCE.finditer(text or ""):
+        sentence = match.group().strip()
+        if _DENIED.search(sentence):
+            continue
+        hedged = _HEDGED.search(sentence)
+        problems = []
+        if not left and (_SURE_LEFT.search(sentence)
+                         or (not hedged and _DID_LEAVE.search(sentence))):
+            problems.append("no finding proves that data left the computer")
+        if (not secrets and _SECRETS.search(sentence) and _TAKEN.search(sentence)
+                and (not hedged or _CERTAIN.search(sentence))):
+            problems.append("no finding proves that credentials were taken")
+        cited = [i for i in _ID_RE.findall(sentence) if tiers.get(i)]
+        if (not problems and cited and _CERTAIN.search(sentence)
+                and all(tiers[i] != "CONFIRMED" for i in cited)):
+            best = min((tiers[i] for i in cited if tiers[i] in TIERS), key=TIERS.index,
+                       default="UNCONFIRMED")
+            problems.append(f"the cited evidence is only {best}")
+        if problems:
+            out.append((sentence, "; ".join(problems)))
+    return out
+
+
+def mark_overclaims(text: str, findings: list[dict]) -> tuple[str, int]:
+    """Label overstated sentences in place. Returns (text, number of labels)."""
+    found = dict(overclaims(text, findings))
+    for sentence, problem in found.items():
+        text = text.replace(sentence, f"{sentence} [Overstated: {problem}.]")
+    return text, len(found)
 
 
 # ── Agent verdict ─────────────────────────────────────────────────────────
@@ -149,10 +226,13 @@ def finalize_verdict(verdict: dict, findings: list[dict], steps: list[dict],
         e["finding_id"] = str(e.get("finding_id", "")).strip().strip("[]")
     out["key_evidence"] = [e for e in evidence if e["finding_id"] in by_id]
     out["rejected_evidence"] = [e for e in evidence if e["finding_id"] not in by_id]
-    out["summary"] = mark_unknown_ids(_text(verdict.get("summary")), by_id)
+    summary, overstated = mark_overclaims(_text(verdict.get("summary")), findings)
+    out["summary"] = mark_unknown_ids(summary, by_id)
     chain = verdict.get("attack_chain") or []
-    out["attack_chain"] = [mark_unknown_ids(_text(s), by_id)
+    out["attack_chain"] = [mark_unknown_ids(mark_overclaims(_text(s), findings)[0], by_id)
                            for s in (chain if isinstance(chain, list) else [chain])]
+    if overstated:
+        notes.append(f"{overstated} sentence(s) of the summary claim more than the evidence shows.")
     if out["rejected_evidence"]:
         ids = ", ".join(e["finding_id"] or "?" for e in out["rejected_evidence"])
         notes.append(f"Removed evidence that does not exist in this case: {ids}.")
@@ -217,11 +297,16 @@ def gate_narrative(narrative: dict, findings: list[dict]) -> dict:
             # A list of everything is not a list of what matters.
             kept = sorted(kept, key=lambda k: rank[k["finding_id"]])[:MAX_KEY_FINDINGS]
         out[field] = kept
+    overstated = 0
     for field in ("attack_narrative", "threat_assessment"):
         if narrative.get(field):
             # The report prints its own heading; models often add another one.
             text = _HEADING.sub("", _text(narrative[field])).strip()
+            text, count = mark_overclaims(text, findings)
+            overstated += count
             out[field] = mark_unknown_ids(text, known)
+    if overstated:
+        out["overstated_sentences"] = overstated
     if invented:
         out["invented_ids"] = sorted(invented)
         logger.warning(f"Narrative cited findings that do not exist: {sorted(invented)}")
