@@ -24,7 +24,10 @@ from __future__ import annotations
 import re
 import json
 import logging
+from datetime import datetime, timezone
 from typing import Any
+
+from app.detection.unix import match
 
 logger = logging.getLogger(__name__)
 
@@ -123,7 +126,7 @@ _SUSPICIOUS_PATHS = re.compile(
 
 def _parse_apache(rows: list[dict]) -> list[dict]:
     findings = []
-    for row in rows:
+    for idx, row in enumerate(rows):
         line = row.get("raw", "")
         m = _APACHE_RE.match(line)
         if not m:
@@ -135,25 +138,27 @@ def _parse_apache(rows: list[dict]) -> list[dict]:
         method = m.group("method")
         ts     = m.group("ts")
 
-        # Only flag anomalous requests
-        if status.startswith("4") or status.startswith("5") or _SUSPICIOUS_PATHS.search(path):
-            sev = "high" if (_SUSPICIOUS_PATHS.search(path) or status == "500") else "medium"
-            findings.append({
-                "category":    "network_anomaly",
-                "severity":    sev,
-                "mitre":       "T1190",
-                "name":        f"HTTP {status} — {method} {path[:80]}",
-                "description": (
-                    f"Web server {status} response: {method} {path} from {ip}"
-                ),
-                "timestamp":   ts,
-                "evidence": {
-                    "source_ip":  ip,
-                    "method":     method,
-                    "path":       path,
-                    "status":     status,
-                },
-            })
+        # A public server answers thousands of probes with 404 every day, so only
+        # what got an answer, or broke the server, is worth attention.
+        probe = _SUSPICIOUS_PATHS.search(path)
+        if probe and status.startswith("2"):
+            sev, name = "medium", "Suspicious web request was answered"
+        elif probe:
+            sev, name = "low", "Suspicious web requests, refused"
+        elif status.startswith("5"):
+            sev, name = "low", "Web server errors"
+        else:
+            continue
+        findings.append({
+            "category":    "network_anomaly",
+            "severity":    sev,
+            "mitre":       "T1190",
+            "name":        name,
+            "description": f"HTTP {status}: {method} {path[:300]} from {ip}",
+            "timestamp":   ts,
+            "evidence":    {"row_index": idx, "source_ip": ip, "method": method,
+                            "path": path[:300], "status": status},
+        })
     return findings
 
 
@@ -266,41 +271,80 @@ def _parse_zeek(rows: list[dict], log_type: str) -> list[dict]:
 # ── Generic syslog / auth.log parser ───────────────────────────────────────
 
 _AUTH_PATTERNS = [
-    (re.compile(r'Failed password for (?:invalid user )?(\S+) from (\S+)',    re.I), "high",   "T1110.001", "SSH brute-force / failed password"),
     (re.compile(r'Accepted (?:password|publickey) for (\S+) from (\S+)',      re.I), "low",    "T1078",     "SSH successful login"),
-    (re.compile(r'Invalid user (\S+) from (\S+)',                             re.I), "medium", "T1110.003", "SSH invalid user enumeration"),
-    (re.compile(r'sudo:\s+(\S+) : .*COMMAND=(.*)',                            re.I), "medium", "T1548.003", "Sudo command execution"),
-    (re.compile(r'useradd|groupadd|usermod|passwd (?!:)',                     re.I), "high",   "T1136.001", "User/group modification"),
-    (re.compile(r'crontab|at\.allow|/etc/cron',                              re.I), "medium", "T1053.003", "Cron persistence"),
-    (re.compile(r'segfault|kernel BUG|Oops|panic',                           re.I), "medium", "T1499",     "Kernel error / crash"),
+    (re.compile(r'sudo:\s+(\S+) : .*COMMAND=(.*)',                            re.I), "low",    "T1548.003", "Sudo command execution"),
+    (re.compile(r'new user:|(?:useradd|usermod|groupadd)\[\d+\]|password changed for', re.I), "medium", "T1136.001", "User/group modification"),
+    (re.compile(r'crontab\[\d+\].*(?:REPLACE|EDIT)|at\.allow',                              re.I), "low",    "T1053.003", "Cron change or use"),
+    (re.compile(r'segfault|kernel BUG|Oops|panic',                           re.I), "low",    "T1499",     "Kernel error / crash"),
     (re.compile(r'iptables|ufw|firewalld',                                   re.I), "low",    "T1562.004", "Firewall rule change"),
-    (re.compile(r'insmod|modprobe|rmmod',                                    re.I), "high",   "T1547.006", "Kernel module load/unload"),
+    (re.compile(r'insmod|modprobe|rmmod',                                    re.I), "medium", "T1547.006", "Kernel module load/unload"),
     (re.compile(r'(chmod|chown)\s+[0-9]*7[0-9]*\s',                        re.I), "medium", "T1222",     "Permissive file permission change"),
 ]
 
-def _parse_syslog(rows: list[dict]) -> list[dict]:
-    findings = []
-    for row in rows:
-        line = row.get("raw", "")
-        ts   = row.get("timestamp", "")
+# This many failed logins from one address is guessing, not a typing mistake.
+BRUTE_FORCE = 10
+_SOURCE = re.compile(r"\bfrom (\S+)")
+_FAILED = re.compile(r"Failed (?:password|publickey|keyboard)|Invalid user|authentication failure", re.I)
+_ACCEPTED = re.compile(r"Accepted (?:password|publickey|keyboard\S*) for (\S+) from (\S+)", re.I)
 
+
+def _utc(line: str) -> str:
+    """The time at the start of a line, in UTC. Classic syslog has no year: ""."""
+    m = re.match(r"(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d)(?:[.,]\d+)?(Z|[+-]\d\d:?\d\d)?", line)
+    if not m:
+        return ""
+    zone = (m.group(3) or "Z").replace("Z", "+00:00")
+    when = datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}{zone}")
+    return when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_syslog(rows: list[dict]) -> list[dict]:
+    findings, failed = [], {}
+
+    def add(idx, line, category, severity, mitre, name, description="", **evidence):
+        when = _utc(line)
+        if when:
+            evidence["timestamp"] = when
+        findings.append({"category": category, "severity": severity, "mitre": mitre, "name": name,
+                         "description": description or line[:300].strip(),
+                         "evidence": {"row_index": idx, **evidence, "raw": line[:300]}})
+
+    for idx, row in enumerate(rows):
+        line = str(row.get("raw") or "")
+        login = _ACCEPTED.search(line)
+        if login and failed.get(login.group(2), [0])[0] >= BRUTE_FORCE:
+            add(idx, line, "credential_access", "critical", "T1110.001", "SSH login after many failed attempts",
+                f"{login.group(2)} failed {failed[login.group(2)][0]} times and then logged in as "
+                f"{login.group(1)}: {line[:200].strip()}", user=login.group(1), source=login.group(2))
+            continue
+        if _FAILED.search(line):
+            source = _SOURCE.search(line)
+            if source:
+                entry = failed.setdefault(source.group(1), [0, idx, line])
+                entry[0] += 1
+            continue
+        command = re.search(r"COMMAND=(.*)", line)
+        hit = match(command.group(1)) if command else None
+        if hit:
+            add(idx, line, "execution", hit[1], hit[2], f"Command run with sudo: {hit[0]}")
+            continue
         for pattern, sev, mitre, label in _AUTH_PATTERNS:
             m = pattern.search(line)
             if m:
                 groups = m.groups()
-                user = groups[0] if groups else ""
-                src  = groups[1] if len(groups) > 1 else ""
-                findings.append({
-                    "category":    "process_anomaly" if "sudo" in label.lower() else "credential_access",
-                    "severity":    sev,
-                    "mitre":       mitre,
-                    "name":        label,
-                    "description": line[:200].strip(),
-                    "timestamp":   ts,
-                    "evidence":    {"user": user, "source": src, "raw": line[:300]},
-                })
+                add(idx, line, "process_anomaly" if "sudo" in label.lower() else "credential_access",
+                    sev, mitre, label, user=groups[0] if groups else "",
+                    source=groups[1] if len(groups) > 1 else "")
                 break  # one match per line is enough
 
+    guessing = {s: e for s, e in failed.items() if e[0] >= BRUTE_FORCE}
+    for source, (count, idx, line) in sorted(guessing.items(), key=lambda i: -i[1][0])[:20]:
+        add(idx, line, "credential_access", "medium", "T1110.001", f"SSH password guessing from {source}",
+            f"{count} failed logins from {source}. First: {line[:200].strip()}", source=source, attempt_count=count)
+    few = [e for e in failed.values() if e[0] < BRUTE_FORCE]
+    if few:
+        add(few[0][1], few[0][2], "credential_access", "low", "T1110", "Failed logins",
+            f"{sum(e[0] for e in few)} failed logins from {len(few)} addresses, few from each.")
     return findings
 
 
@@ -396,13 +440,15 @@ def _sniff_log_type(rows: list[dict], artifact_key: str) -> str:
 
 # ── Main entry point called by detection routing ───────────────────────────
 
-def detect_textlogs(engine: Any, key: str, rows: list[dict]) -> list[dict]:
+MAX_FINDINGS = 5000     # equal ones are joined afterwards
+
+def detect_textlogs(engine: Any, key: str, rows: list[dict]) -> None:
     """
     Entry point registered in detection/__init__.py for text-based log formats.
     Called automatically whenever an artifact key matches the route patterns.
     """
     if not rows:
-        return []
+        return
 
     log_type = _sniff_log_type(rows, key)
     logger.info(f"detect_textlogs: key={key!r} → detected type={log_type} ({len(rows)} rows)")
@@ -422,24 +468,17 @@ def detect_textlogs(engine: Any, key: str, rows: list[dict]) -> list[dict]:
 
     if not raw_findings:
         logger.info(f"detect_textlogs: no findings from {key!r}")
-        return []
+        return
 
     logger.info(f"detect_textlogs: {len(raw_findings)} findings from {key!r} ({log_type})")
 
-    # Normalise to the Finding schema the engine expects
-    findings = []
-    for i, f in enumerate(raw_findings):
-        findings.append({
-            "id":          f"TL{i:04d}",
-            "category":    f.get("category", "sigma_detection"),
-            "severity":    f.get("severity", "medium"),
-            "mitre":       f.get("mitre", ""),
-            "name":        f.get("name", "Log finding"),
-            "description": f.get("description", ""),
-            "timestamp":   f.get("timestamp", ""),
-            "source":      key,
-            "evidence":    f.get("evidence", {}),
-            "count":       1,
-        })
-
-    return findings
+    # These used to be returned to a caller that ignores the result, so no text
+    # log ever produced a finding.
+    for f in raw_findings[:MAX_FINDINGS]:
+        engine._add_finding(
+            f.get("category", "sigma_detection"), f.get("severity", "medium"),
+            str(f.get("name") or "Log finding")[:160], str(f.get("description") or ""), key,
+            {**f.get("evidence", {}), **({"timestamp": f["timestamp"]} if f.get("timestamp") else {})},
+            score={"critical": 85, "high": 70, "medium": 45}.get(f.get("severity"), 20), mitre=f.get("mitre", ""))
+    if len(raw_findings) > MAX_FINDINGS:
+        logger.warning(f"detect_textlogs: {key!r}: {len(raw_findings)} hits, first {MAX_FINDINGS} kept")

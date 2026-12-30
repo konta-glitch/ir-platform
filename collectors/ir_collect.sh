@@ -1,353 +1,701 @@
-#!/usr/bin/env bash
+#!/bin/sh
 #
-# IR Collector — Standalone forensic artifact collector for Linux/macOS
-# No dependencies beyond standard OS tools
+# IR Collector - standalone forensic artifact collector for Linux and macOS.
+# Needs only what every system has: sh, awk, sed, find, tar. No Python.
+# It reads; the only thing it writes is its own output.
 #
-# Usage:
-#   chmod +x ir_collect.sh
-#   sudo ./ir_collect.sh          # Full collection (recommended)
-#   sudo ./ir_collect.sh --quick  # Quick triage
+#   sudo sh ir_collect.sh                   full collection (recommended)
+#   sudo sh ir_collect.sh --quick           live state and persistence only
+#   sudo sh ir_collect.sh --collect-files   also copy suspicious files, for YARA
+#   sudo sh ir_collect.sh --output DIR      where to put the archive (default: here)
 #
+# The archive holds personal data (command history, logins, file names).
+# Get authorisation first and handle it as evidence.
+#
+# What could not be collected is written to collection_log.json, and the
+# platform shows it in the report. An empty result is not a clean result.
 
-set -uo pipefail
+export LC_ALL=C TZ=UTC0 COPYFILE_DISABLE=1
+umask 077
+PATH="$PATH:/usr/sbin:/sbin:/usr/local/sbin"
 
-QUICK=false
-[[ "${1:-}" == "--quick" || "${1:-}" == "-q" ]] && QUICK=true
+usage() { sed -n '3,17s/^# \{0,1\}//p' "$0"; }
 
-HOSTNAME=$(hostname)
-TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-COLLECTION="IR_${HOSTNAME}_${TIMESTAMP}"
-OUTDIR="/tmp/${COLLECTION}"
-IS_ROOT=$([[ $EUID -eq 0 ]] && echo true || echo false)
-IS_MAC=$([[ "$(uname)" == "Darwin" ]] && echo true || echo false)
+QUICK=false FILES=false DEST=$(pwd) MAX_MB=32
+while [ $# -gt 0 ]; do
+    case $1 in
+        -q|--quick) QUICK=true ;;
+        --collect-files) FILES=true ;;
+        -o|--output) [ $# -gt 1 ] || { echo "--output needs a folder" >&2; exit 2; }; shift; DEST=$1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+    shift
+done
+[ -d "$DEST" ] && [ -w "$DEST" ] || { echo "Cannot write to $DEST" >&2; exit 2; }
+DEST=$(cd "$DEST" && pwd)
 
-mkdir -p "$OUTDIR"
+OS=$(uname -s)
+case $OS in
+    Linux) MAC=false ;;
+    Darwin) MAC=true ;;
+    *) echo "Unsupported system: $OS" >&2; exit 2 ;;
+esac
+[ "$(id -u)" = 0 ] && ROOT=true || ROOT=false
+# uname -n on a Mac is often just the address the router gave it.
+$MAC && HOST=$(scutil --get LocalHostName 2>/dev/null) || HOST=
+HOST=${HOST:-$(uname -n)}
+NAME="IR_$(printf %s "$HOST" | tr -c 'A-Za-z0-9.-' '_')_$(date +%Y%m%d_%H%M%S)"
 
-echo ""
-echo "╔══════════════════════════════════════════╗"
-echo "║        IR Collector (Standalone)          ║"
-echo "╚══════════════════════════════════════════╝"
-echo ""
-echo "  Host:    $HOSTNAME"
-echo "  Time:    $(date '+%Y-%m-%d %H:%M:%S')"
-echo "  OS:      $(uname -s) $(uname -r)"
-echo "  Root:    $IS_ROOT"
-echo "  Output:  $OUTDIR"
-echo "  Mode:    $([ "$QUICK" = true ] && echo 'Quick triage' || echo 'Full collection')"
-echo ""
+WORK=$(mktemp -d "$DEST/.ir_collect.XXXXXX") || exit 1
+OUT="$WORK/$NAME"
+TMP="$WORK/tmp"
+mkdir "$OUT" "$TMP" || exit 1
+trap 'rm -rf "$WORK"' EXIT
+trap 'echo; echo "Interrupted, nothing was kept." >&2; exit 130' INT TERM HUP
+: > "$TMP/log"
 
-if [ "$IS_ROOT" = false ]; then
-    echo "  [!] Not running as root — some artifacts will be limited"
-    echo ""
+TAB=$(printf '\t')
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# ---- Output -----------------------------------------------------------------
+
+# Lines of tab-separated fields to a JSON list of objects: rows "name path" < tsv
+rows() {
+    tr -d '\000-\010\013-\037\177' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' |
+    awk -F "$TAB" -v names="$1" '
+        BEGIN { n = split(names, k, " "); ORS = ""; print "[" }
+        NF {
+            print (seen++ ? ",\n{" : "{")
+            for (i = 1; i <= n; i++) {
+                print (i > 1 ? "," : "") "\"" k[i] "\":\"" $i
+                if (i == n) for (j = n + 1; j <= NF; j++) print " " $j
+                print "\""
+            }
+            print "}"
+        }
+        END { print "]\n" }'
+}
+
+# note ARTIFACT STATUS REASON      status: error (nothing) or partial
+note() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$TMP/log"; }
+
+# collect ARTIFACT "field names" FUNCTION      the function prints the rows
+collect() {
+    printf '  [*] %-24s' "$1"
+    : > "$TMP/why"
+    "$3" > "$TMP/tsv" 2> "$TMP/err"
+    count=$(grep -c . "$TMP/tsv")
+    if [ "$count" = 0 ] && [ -s "$TMP/why" ]; then
+        note "$1" error "$(head -n 1 "$TMP/why")"
+        echo " not collected: $(head -n 1 "$TMP/why")"
+        return
+    fi
+    while read -r why; do note "$1" partial "$why"; done < "$TMP/why"
+    rows "$2" < "$TMP/tsv" > "$OUT/$1.json"
+    echo " $count"
+}
+# Called by a collecting function: why something is missing.
+missing() { echo "$*" >> "$TMP/why"; }
+
+# limited SECONDS COMMAND...      macOS has no timeout(1)
+limited() {
+    secs=$1; shift
+    "$@" & job=$!
+    ( n=0; while [ $n -lt "$secs" ]; do sleep 1; kill -0 $job 2>/dev/null || exit 0; n=$((n + 1)); done
+      kill $job 2>/dev/null ) >/dev/null 2>&1 & guard=$!
+    wait $job 2>/dev/null; code=$?
+    kill $guard 2>/dev/null; wait $guard 2>/dev/null
+    [ $code -lt 128 ] || missing "stopped after $secs seconds"
+    return $code
+}
+
+# last_lines NUMBER      keeps the newest lines and says so when it cuts
+last_lines() {
+    cat > "$TMP/all"
+    total=$(wc -l < "$TMP/all" | tr -d ' ')
+    [ "$total" -le "$1" ] || missing "only the newest $1 of $total lines"
+    tail -n "$1" "$TMP/all"
+}
+
+AWK_TIME='function iso(e,  d, s, z, era, doe, yoe, doy, mp, day, m, y) {
+    if (e == "" || e + 0 <= 0) return ""
+    e = int(e); d = int(e / 86400); s = e - d * 86400
+    z = d + 719468; era = int(z / 146097); doe = z - era * 146097
+    yoe = int((doe - int(doe / 1460) + int(doe / 36524) - int(doe / 146096)) / 365)
+    doy = doe - (365 * yoe + int(yoe / 4) - int(yoe / 100)); mp = int((5 * doy + 2) / 153)
+    day = doy - int((153 * mp + 2) / 5) + 1; m = mp < 10 ? mp + 3 : mp - 9
+    y = yoe + era * 400 + (m <= 2)
+    return sprintf("%04d-%02d-%02dT%02d:%02d:%02dZ", y, m, day, int(s / 3600), int(s % 3600 / 60), s % 60) }'
+
+# File names on input, one per line -> path size mode owner modified changed
+describe() {
+    if $MAC; then
+        tr '\n' '\0' | xargs -0 stat -f "%z$TAB%Sp$TAB%Su$TAB%m$TAB%c$TAB%N" 2>/dev/null
+    else
+        tr '\n' '\0' | xargs -0 stat -c "%s$TAB%A$TAB%U$TAB%Y$TAB%Z$TAB%n" 2>/dev/null
+    fi | awk -F "$TAB" -v OFS="$TAB" "$AWK_TIME"' NF >= 6 { print $6, $1, $2, $3, iso($4), iso($5) }'
+}
+modified() { printf '%s\n' "$1" | describe | cut -f5; }
+
+# File names on input -> path sha256
+hashes() {
+    if have sha256sum; then set -- sha256sum
+    elif have shasum; then set -- shasum -a 256
+    else missing "no sha256 tool, files have no hash"; cat >/dev/null; return; fi
+    tr '\n' '\0' | xargs -0 "$@" 2>/dev/null | awk -v OFS="$TAB" '
+        /^[0-9a-f]/ { h = $1; sub(/^[0-9a-f]+ [ *]/, ""); print $0, h }'
+}
+
+# join_on FILE COLUMN      adds the value of FILE (key <tab> value) as last field
+join_on() {
+    awk -F "$TAB" -v OFS="$TAB" -v table="$1" -v col="$2" '
+        BEGIN { while ((getline line < table) > 0) { i = index(line, FS); v[substr(line, 1, i - 1)] = substr(line, i + 1) } }
+        { print $0, v[$col] }'
+}
+
+# user <tab> home folder of everyone who has one
+if $MAC; then
+    for h in /Users/* /var/root; do
+        [ -d "$h" ] && [ "$h" != /Users/Shared ] && printf '%s\t%s\n' "$(basename "$h")" "$h"
+    done > "$TMP/homes"
+else
+    awk -F: -v OFS="$TAB" '$6 ~ "^/." && !seen[$6]++ && $6 !~ "^/(bin|sbin|dev|proc|usr/s?bin|nonexistent)$" { print $1, $6 }' \
+        /etc/passwd | while IFS="$TAB" read -r u h; do [ -d "$h" ] && printf '%s\t%s\n' "$u" "$h"; done > "$TMP/homes"
 fi
 
-collect() {
-    local name=$1
-    shift
-    printf "  [*] Collecting: %s..." "$name"
-    local outfile="$OUTDIR/${name}.json"
-    if eval "$@" > "$outfile" 2>/dev/null; then
-        local size=$(wc -c < "$outfile" | tr -d ' ')
-        echo " OK (${size}B)"
+echo
+echo "  IR Collector - $HOST ($OS $(uname -r))"
+echo "  Mode: $($QUICK && echo quick || echo full)$($FILES && echo ', with file content')"
+if ! $ROOT; then
+    echo "  [!] Not running as root: other users' processes, logs and files will be missing"
+    note "whole collection" partial "not run as root: other users' processes, protected logs and files are missing"
+fi
+echo
+
+# ---- System -----------------------------------------------------------------
+
+system_info() {
+    if $MAC; then
+        version="$(sw_vers -productName) $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
+        boot=$(sysctl -n kern.boottime | sed 's/^{ sec = \([0-9]*\).*/\1/')
+        zone=$(readlink /etc/localtime | sed 's/.*zoneinfo\///')
     else
-        echo " SKIPPED"
-        echo '{"error":"not available"}' > "$outfile"
+        version=$(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\).*/\1/p' /etc/os-release)
+        boot=$(awk '$1 == "btime" { print $2 }' /proc/stat)
+        zone=$(cat /etc/timezone 2>/dev/null || readlink /etc/localtime | sed 's/.*zoneinfo\///')
+    fi
+    printf '%s\t' "$HOST" "$OS" "$version" "$(uname -r)" "$(uname -m)"
+    echo "$boot" | awk "$AWK_TIME"'{ printf "%s\t", iso($1) }'
+    printf '%s\t' "$zone" "$(date +%Y-%m-%dT%H:%M:%SZ)" "$(id -un)"
+    printf '%s\n' "$ROOT"
+}
+collect system_info "hostname os os_version kernel architecture last_boot timezone collection_time user is_root" system_info
+
+# ---- Processes ----------------------------------------------------------------
+
+processes_linux() {
+    hertz=$(getconf CLK_TCK 2>/dev/null || echo 100)
+    boot=$(awk '$1 == "btime" { print $2 }' /proc/stat)
+    awk -F: -v OFS="$TAB" '{ print $3, $1 }' /etc/passwd > "$TMP/uids"
+    : > "$TMP/deleted"
+    for p in /proc/[0-9]*; do
+        pid=${p#/proc/}
+        stat=$(cat "$p/stat" 2>/dev/null) || continue
+        name=${stat#*(}; name=${name%)*}
+        set -f; set -- ${stat##*) }; set +f
+        ppid=$2; start=${20}
+        exe=$(readlink "$p/exe" 2>/dev/null)
+        # A deleted or in-memory program can still be hashed through /proc.
+        case $exe in *" (deleted)"|/memfd:*) echo "$p/exe" | hashes | sed "s|^[^$TAB]*|$pid|" >> "$TMP/deleted" ;; esac
+        preload=$(tr '\000' '\n' < "$p/environ" 2>/dev/null | sed -n 's/^LD_PRELOAD=//p' | head -n 1)
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$ppid" \
+            "$(awk '$1 == "Uid:" { print $2 }' "$p/status" 2>/dev/null)" "$name" "$exe" \
+            "$((boot + ${start:-0} / hertz))" "$preload" \
+            "$(tr '\000\t\n' '   ' < "$p/cmdline" 2>/dev/null)"
+    done > "$TMP/ps"
+    cut -f5 "$TMP/ps" | grep '^/' | grep -v '(deleted)$' | sort -u | tee "$TMP/programs" | hashes > "$TMP/sha"
+    join_on "$TMP/uids" 3 < "$TMP/ps" | join_on "$TMP/sha" 5 | join_on "$TMP/deleted" 1 |
+        awk -F "$TAB" -v OFS="$TAB" "$AWK_TIME"'{ print $1, $2, ($9 == "" ? $3 : $9), $4, $5, iso($6), $7, $10 $11, $8 }'
+}
+processes_mac() {
+    # Two calls: both the program and its arguments may contain spaces.
+    ps -axwwo pid=,args= | sed "s/^ *\([0-9]*\) /\1$TAB/" > "$TMP/args"
+    ps -axwwo pid=,ppid=,user=,lstart=,comm= | awk -v OFS="$TAB" '{
+        pid = $1; ppid = $2; user = $3
+        when = sprintf("%s-%02d-%02dT%sZ", $8, (index("JanFebMarAprMayJunJulAugSepOctNovDec", $5) + 2) / 3, $6, $7)
+        for (i = 0; i < 8; i++) sub(/^ *[^ ]+/, "")
+        sub(/^ */, ""); n = split($0, part, "/"); print pid, ppid, user, part[n], $0, when, "" }' > "$TMP/ps"
+    cut -f5 "$TMP/ps" | grep '^/' | sort -u | tee "$TMP/programs" | hashes > "$TMP/sha"
+    join_on "$TMP/sha" 5 < "$TMP/ps" | join_on "$TMP/args" 1
+}
+$MAC && f=processes_mac || f=processes_linux
+collect processes "pid ppid user name path create_time ld_preload sha256 cmdline" $f
+
+# ---- Network ------------------------------------------------------------------
+
+# -> proto state local remote pid process_name user
+sockets() {
+    if have lsof && $MAC; then
+        lsof -nP -iTCP -iUDP 2>/dev/null | awk -v OFS="$TAB" 'NR > 1 {
+            state = $NF ~ /^\(/ ? substr($NF, 2, length($NF) - 2) : ""; name = state == "" ? $NF : $(NF - 1)
+            i = index(name, "->"); gsub(/\\x20/, " ", $1)
+            print tolower($8), state, i ? substr(name, 1, i - 1) : name, i ? substr(name, i + 2) : "", $2, $1, $3 }'
+    elif have ss; then
+        ss -tunap 2>/dev/null | awk -v OFS="$TAB" 'NR > 1 {
+            pid = name = ""
+            if (match($0, /pid=[0-9]+/)) pid = substr($0, RSTART + 4, RLENGTH - 4)
+            if (match($0, /\(\("[^"]*"/)) name = substr($0, RSTART + 3, RLENGTH - 4)
+            state = $2 == "ESTAB" ? "ESTABLISHED" : $2; print $1, state, $5, $6, pid, name, "" }'
+    elif have netstat; then
+        netstat -tunap 2>/dev/null | awk -v OFS="$TAB" '/^(tcp|udp)/ {
+            state = /^tcp/ ? $6 : ""; who = /^tcp/ ? $7 : $NF; i = index(who, "/")
+            print $1, state, $4, $5, i ? substr(who, 1, i - 1) : "", i ? substr(who, i + 1) : "", "" }'
+    elif [ -r /proc/net/tcp ]; then
+        missing "no ss or netstat: IPv4 TCP only, without process names"
+        awk -v OFS="$TAB" 'function hex(s,  i, n) { n = 0; for (i = 1; i <= length(s); i++) n = n * 16 + index("0123456789ABCDEF", substr(s, i, 1)) - 1; return n }
+            function addr(s) { return hex(substr(s, 7, 2)) "." hex(substr(s, 5, 2)) "." hex(substr(s, 3, 2)) "." hex(substr(s, 1, 2)) ":" hex(substr(s, 10)) }
+            NR > 1 { print "tcp", $4 == "0A" ? "LISTEN" : $4 == "01" ? "ESTABLISHED" : "STATE_" $4, addr($2), addr($3), "", "", "" }' /proc/net/tcp
+    else
+        missing "no lsof, ss or netstat"
     fi
 }
+connections() { sockets > "$TMP/sockets"; awk -F "$TAB" '$2 != "LISTEN" && $4 != "" && $4 !~ /[:.]\*$/' "$TMP/sockets"; }
+listening() { awk -F "$TAB" '!($2 != "LISTEN" && $4 != "" && $4 !~ /[:.]\*$/)' "$TMP/sockets"; }
+arp_table() {
+    if $MAC; then arp -an | awk -v OFS="$TAB" '{ gsub(/[()]/, "", $2); print $2, $4, $6 }'
+    else awk -v OFS="$TAB" 'NR > 1 { print $1, $4, $6 }' /proc/net/arp; fi
+}
+interfaces() {
+    if have ip; then ip -o addr | awk -v OFS="$TAB" '{ print $2, $3, $4 }'
+    elif have ifconfig; then ifconfig | awk -v OFS="$TAB" '/^[a-z]/ { i = $1; sub(/:$/, "", i) } $1 ~ /^inet6?$/ { print i, $1, $2 }'
+    else missing "no ip or ifconfig"; fi
+}
+name_settings() {
+    for f in /etc/hosts /etc/resolv.conf; do
+        [ -r "$f" ] && grep -v '^[[:space:]]*\(#\|$\)' "$f" | tr '\t' ' ' | sed "s|^|$f$TAB|"
+    done
+}
+sockets_fields="proto state local remote pid process_name user"
+collect network_connections "$sockets_fields" connections
+collect listening_ports "$sockets_fields" listening
+collect arp_table "ip mac interface" arp_table
+collect network_interfaces "interface family address" interfaces
+collect hosts_and_resolver "path line" name_settings
 
-# Helper: convert tabular output to JSON array
-to_json_array() {
-    python3 -c "
-import sys, json
-lines = sys.stdin.read().strip().split('\n')
-if len(lines) < 2:
-    print('[]')
-else:
-    headers = lines[0].split()
-    rows = []
-    for line in lines[1:]:
-        parts = line.split(None, len(headers)-1)
-        row = {}
-        for i, h in enumerate(headers):
-            row[h] = parts[i] if i < len(parts) else ''
-        rows.append(row)
-    print(json.dumps(rows))
-" 2>/dev/null || echo '[]'
+# ---- Persistence ----------------------------------------------------------------
+
+# FILE -> its lines that are not empty or comments, on one line each
+code_lines() { grep -v '^[[:space:]]*\(#\|$\)' "$1" 2>/dev/null | tr '\t' ' '; }
+
+cron_jobs() {
+    for f in /etc/crontab /etc/anacrontab /etc/cron.d/* /etc/cron.hourly/* /etc/cron.daily/* /etc/cron.weekly/* \
+             /etc/cron.monthly/* /var/spool/cron/* /var/spool/cron/crontabs/* /usr/lib/cron/tabs/* \
+             /etc/periodic/*/* /var/at/jobs/* /var/spool/at/* /var/spool/cron/atjobs/*; do
+        [ -f "$f" ] || continue
+        [ -r "$f" ] || { missing "$f is not readable"; continue; }
+        when=$(modified "$f")
+        case $f in
+            /etc/cron.[hdwm]*ly/*|/etc/periodic/*) schedule=$(basename "$(dirname "$f")") ;;
+            *) schedule= ;;
+        esac
+        code_lines "$f" | sed "s|^|$f$TAB$when$TAB$schedule$TAB|"
+    done
+    $ROOT || for d in /var/spool/cron/crontabs /usr/lib/cron/tabs; do
+        [ -d "$d" ] && missing "crontabs of all users need root"
+    done
+    $ROOT || crontab -l 2>/dev/null | grep -v '^#' | sed "s|^|crontab of $(id -un)$TAB$TAB$TAB|"
+}
+collect cron_jobs "path modified schedule command" cron_jobs
+
+systemd_units() {
+    have systemctl && systemctl list-units --all --no-legend --no-pager --plain 2>/dev/null |
+        awk -v OFS="$TAB" '{ print $1, $3 "/" $4 }' > "$TMP/active"
+    [ -f "$TMP/active" ] || : > "$TMP/active"
+    { for d in /etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system \
+               /lib/systemd/system /etc/systemd/user; do
+          [ -d "$d" ] && [ ! -L "${d%/systemd/*}" ] && find "$d" -type f \( -name '*.service' -o -name '*.timer' -o -name '*.path' -o -name '*.socket' -o -name '*.conf' \)
+      done
+      while IFS="$TAB" read -r u h; do find "$h/.config/systemd" -type f 2>/dev/null; done < "$TMP/homes"
+    } | sort -u > "$TMP/units"
+    [ -s "$TMP/units" ] || { missing "no systemd units on this system"; return; }
+    describe < "$TMP/units" | awk -F "$TAB" -v OFS="$TAB" '{ print $1, $5 }' > "$TMP/unit_times"
+    # One row per command a unit can start.
+    tr '\n' '\0' < "$TMP/units" | xargs -0 awk -v OFS="$TAB" '
+        FNR == 1 { user = "" }
+        /^User=/ { user = substr($0, 6) }
+        /^(Exec[A-Za-z]*|OnCalendar|OnBootSec|OnUnitActiveSec|PathExists|PathChanged|PathModified|Environment|EnvironmentFile|ListenStream)=./ {
+            i = index($0, "="); n = split(FILENAME, p, "/"); v = substr($0, i + 1); gsub(/\t/, " ", v)
+            if (substr($0, 1, 11) == "Environment" && v !~ /LD_PRELOAD|LD_LIBRARY_PATH/) next
+            print p[n], FILENAME, user, substr($0, 1, i - 1), v }' |
+        join_on "$TMP/unit_times" 2 | join_on "$TMP/active" 1 |
+        awk -F "$TAB" -v OFS="$TAB" '{ print $1, $2, $3, $6, $7, $4, $5 }'
 }
 
-# ═══════════════════════════════════════════
-# System info
-# ═══════════════════════════════════════════
+# FILE KEY      a plist value on one line
+plist() { [ -f "$1" ] && /usr/libexec/PlistBuddy -c "Print :$2" "$1" 2>/dev/null | grep -v '^\(Array {\|Dict {\|}\)$' | sed 's/^ *//' | tr '\n\t' '  ' | sed 's/ $//'; }
 
-collect "system_info" 'python3 -c "
-import json, os, platform, datetime
-print(json.dumps({
-    \"hostname\": \"'$HOSTNAME'\",
-    \"os\": platform.system(),
-    \"os_version\": platform.version(),
-    \"kernel\": platform.release(),
-    \"arch\": platform.machine(),
-    \"uptime\": open(\"/proc/uptime\").read().split()[0] if os.path.exists(\"/proc/uptime\") else \"unknown\",
-    \"collection_time\": datetime.datetime.now().isoformat(),
-    \"is_root\": '$IS_ROOT',
-    \"user\": os.environ.get(\"USER\",\"unknown\")
-}))"'
-
-# ═══════════════════════════════════════════
-# Processes
-# ═══════════════════════════════════════════
-
-collect "processes" 'python3 -c "
-import subprocess, json, hashlib, os
-result = subprocess.run([\"ps\", \"auxww\"], capture_output=True, text=True)
-lines = result.stdout.strip().split(\"\n\")
-procs = []
-for line in lines[1:]:
-    parts = line.split(None, 10)
-    if len(parts) >= 11:
-        exe = parts[10].split()[0] if parts[10] else \"\"
-        h = \"\"
-        if exe.startswith(\"/\") and os.path.isfile(exe):
-            try:
-                h = hashlib.sha256(open(exe,\"rb\").read()).hexdigest()
-            except: pass
-        procs.append({
-            \"user\": parts[0], \"pid\": parts[1], \"cpu\": parts[2],
-            \"mem\": parts[3], \"vsz\": parts[4], \"rss\": parts[5],
-            \"stat\": parts[7], \"start\": parts[8], \"time\": parts[9],
-            \"command\": parts[10], \"sha256\": h
-        })
-print(json.dumps(procs))"'
-
-# ═══════════════════════════════════════════
-# Network
-# ═══════════════════════════════════════════
-
-if [ "$IS_MAC" = true ]; then
-    collect "network_connections" 'netstat -an -p tcp 2>/dev/null | python3 -c "
-import sys, json, re
-conns = []
-for line in sys.stdin:
-    if \"ESTABLISHED\" in line or \"LISTEN\" in line or \"SYN\" in line:
-        parts = line.split()
-        if len(parts) >= 5:
-            conns.append({\"proto\": parts[0], \"local\": parts[3], \"remote\": parts[4], \"state\": parts[5] if len(parts) > 5 else \"\"})
-print(json.dumps(conns))"'
+signer() {      # who signed a program: "Apple", "unsigned", or the certificate name
+    [ -e "$1" ] || { echo "file missing"; return; }
+    info=$(codesign -dvv "$1" 2>&1)
+    case $info in
+        *"not signed"*) echo unsigned ;;
+        *"Signature=adhoc"*) echo "ad hoc (no identity)" ;;
+        *) printf '%s\n' "$info" | sed -n 's/^Authority=//p' | head -n 1 ;;
+    esac
+}
+launch_items() {
+    { find /Library/LaunchAgents /Library/LaunchDaemons /private/var/db/com.apple.xpc.launchd -name '*.plist' 2>/dev/null
+      while IFS="$TAB" read -r u h; do
+          ls "$h/Library" >/dev/null 2>&1 || { missing "$h/Library is not readable"; continue; }
+          find "$h/Library/LaunchAgents" -name '*.plist' 2>/dev/null
+      done < "$TMP/homes"
+    } > "$TMP/plists"
+    while read -r f; do
+        /usr/libexec/PlistBuddy -c "Print :Label" "$f" >/dev/null 2>&1 || continue
+        program=$(plist "$f" Program)
+        first=$(plist "$f" ProgramArguments:0)
+        command=$(plist "$f" ProgramArguments)
+        target=${program:-$first}
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(plist "$f" Label)" "$f" "$(modified "$f")" \
+            "$(plist "$f" UserName)" "$(plist "$f" RunAtLoad)" "$(signer "$target")" "$target" "${command:-$program}"
+    done < "$TMP/plists"
+}
+background_items() {
+    $ROOT || { missing "needs root"; return; }
+    limited 60 sfltool dumpbtm > "$TMP/btm" 2>/dev/null
+    [ -s "$TMP/btm" ] || { missing "sfltool dumpbtm gave nothing (macOS 13 or later only)"; return; }
+    awk -v OFS="$TAB" '
+        function out() { if (name != "" || url != "") print name, dev, type, state, url, exe; name = dev = type = state = url = exe = "" }
+        /^ *#[0-9]+:/ { out() }
+        { v = $0; sub(/^[^:]*: */, "", v) }
+        /^ *Name:/ { name = v } /^ *Developer Name:/ { dev = v } /^ *Type:/ { type = v }
+        /^ *Disposition:/ { state = v } /^ *URL:/ { url = v } /^ *Executable Path:/ { exe = v }
+        END { out() }' "$TMP/btm"
+}
+extensions() {
+    kmutil showloaded --list-only 2>/dev/null | awk -v OFS="$TAB" '!/com\.apple\./ && /[0-9]/ { print "kernel", $6 " " $7, "", "" }'
+    systemextensionsctl list 2>/dev/null | awk -F "$TAB" -v OFS="$TAB" '/\[/ && !/bundleID/ { print "system", $4, $3, $NF }'
+}
+profiles_list() {
+    $ROOT || { missing "needs root"; return; }
+    profiles list -all 2>/dev/null | grep -i 'profileIdentifier'
+}
+if $MAC; then
+    collect launch_items "name path modified user run_at_load signed_by program command" launch_items
+    collect background_items "name developer type state url path" background_items
+    collect system_extensions "kind name team state" extensions
+    collect configuration_profiles "line" profiles_list
 else
-    collect "network_connections" 'ss -tupn 2>/dev/null | python3 -c "
-import sys, json
-conns = []
-for line in sys.stdin:
-    parts = line.split()
-    if len(parts) >= 5 and parts[0] != \"Netid\":
-        conns.append({\"proto\": parts[0], \"state\": parts[1], \"local\": parts[4], \"remote\": parts[5] if len(parts) > 5 else \"\", \"process\": parts[-1] if \"pid=\" in line else \"\"})
-print(json.dumps(conns))"'
+    collect systemd_units "name path user modified state setting command" systemd_units
+    kernel_modules() {
+        awk -v OFS="$TAB" '{ print $1, $2, $4, $7 }' /proc/modules
+    }
+    collect kernel_modules "name size used_by taint" kernel_modules
 fi
 
-collect "listening_ports" 'python3 -c "
-import subprocess, json
-r = subprocess.run([\"ss\", \"-tlnp\"] if not '$IS_MAC' else [\"lsof\", \"-iTCP\", \"-sTCP:LISTEN\", \"-n\", \"-P\"], capture_output=True, text=True)
-print(json.dumps([{\"line\": l.strip()} for l in r.stdout.strip().split(chr(10)) if l.strip()]))"'
+# Files that run at every login or start, line by line.
+shell_startup() {
+    { for f in /etc/profile /etc/profile.d/* /etc/bashrc /etc/bash.bashrc /etc/bash/bashrc /etc/zshrc /etc/zprofile \
+               /etc/zshenv /etc/zsh/* /etc/environment /etc/rc.local /etc/rc.d/rc.local /etc/ld.so.preload \
+               /etc/udev/rules.d/* /etc/update-motd.d/* /etc/launchd.conf; do
+          [ -f "$f" ] && echo "$f"
+      done
+      while IFS="$TAB" read -r u h; do
+          for f in .profile .bashrc .bash_profile .bash_login .bash_logout .zshrc .zprofile .zshenv .zlogin .zlogout \
+                   .config/fish/config.fish .config/autostart/*.desktop .xprofile .ssh/rc; do
+              eval 'for g in "$h"/'"$f"'; do [ -f "$g" ] && echo "$g"; done'
+          done
+      done < "$TMP/homes"
+    } | sort -u | while read -r f; do
+        when=$(modified "$f")
+        code_lines "$f" | awk -v OFS="$TAB" -v f="$f" -v w="$when" '{ print f, w, $0 }'
+    done
+}
+collect shell_profiles "path modified command" shell_startup
 
-collect "dns_resolv" 'python3 -c "
-import json
-try:
-    data = open(\"/etc/resolv.conf\").read()
-    print(json.dumps({\"resolv_conf\": data}))
-except: print(\"{}\")"'
+# ---- Users and access -------------------------------------------------------------
 
-collect "arp_table" 'arp -a 2>/dev/null | python3 -c "
-import sys, json
-entries = []
-for line in sys.stdin:
-    parts = line.strip().split()
-    if len(parts) >= 3:
-        entries.append({\"entry\": line.strip()})
-print(json.dumps(entries))"'
+accounts() {
+    if $MAC; then
+        admins=" $(dscl . -read /Groups/admin GroupMembership 2>/dev/null | cut -d: -f2-) "
+        dscl . -list /Users UniqueID | while read -r u id; do
+            case $u in _*) continue ;; esac
+            case $admins in *" $u "*) a=yes ;; *) a=no ;; esac
+            printf '%s\t%s\t\t%s\t%s\t%s\t\n' "$u" "$id" \
+                "$(dscl . -read "/Users/$u" NFSHomeDirectory 2>/dev/null | sed 's/^[^:]*: *//')" \
+                "$(dscl . -read "/Users/$u" UserShell 2>/dev/null | sed 's/^[^:]*: *//')" "$a"
+        done
+    else
+        admins=",$(awk -F: '$1 ~ /^(sudo|wheel|admin|docker)$/ { printf "%s,", $4 }' /etc/group)"
+        # From the shadow file only whether a password is set, never the hash.
+        : > "$TMP/shadow"
+        if [ -r /etc/shadow ]; then
+            awk -F: -v OFS="$TAB" '{ print $1, ($2 == "" ? "EMPTY" : $2 ~ /^[!*]/ ? "locked" : "set") }' /etc/shadow > "$TMP/shadow"
+        else missing "password state needs root"; fi
+        awk -F: -v OFS="$TAB" -v admins="$admins" '{ print $1, $3, $4, $6, $7, index(admins, "," $1 ",") ? "yes" : "no" }' /etc/passwd |
+            join_on "$TMP/shadow" 1
+    fi
+}
+collect users "name uid gid home shell admin password" accounts
 
-collect "network_interfaces" 'python3 -c "
-import subprocess, json
-r = subprocess.run([\"ifconfig\"] if '$IS_MAC' else [\"ip\", \"addr\"], capture_output=True, text=True)
-print(json.dumps({\"output\": r.stdout}))"'
+sudo_rules() {
+    $ROOT || { missing "needs root"; return; }
+    for f in /etc/sudoers /etc/sudoers.d/*; do
+        [ -f "$f" ] && code_lines "$f" | grep -v '^Defaults' | sed "s|^|$f$TAB|"
+    done
+}
+collect sudo_rules "path line" sudo_rules
 
-# ═══════════════════════════════════════════
-# Persistence
-# ═══════════════════════════════════════════
+ssh_keys() {
+    while IFS="$TAB" read -r u h; do
+        [ -d "$h/.ssh" ] || continue
+        for f in "$h/.ssh/authorized_keys" "$h/.ssh/authorized_keys2"; do
+            [ -f "$f" ] || continue
+            [ -r "$f" ] || { missing "$f is not readable"; continue; }
+            w=$(modified "$f"); code_lines "$f" | awk -v OFS="$TAB" -v u="$u" -v f="$f" -v w="$w" '{ print u, f, w, $0 }'
+        done
+    done < "$TMP/homes"
+}
+collect ssh_authorized_keys "user path modified key" ssh_keys
 
-collect "crontabs" 'python3 -c "
-import subprocess, json, os, glob
-crons = []
-# User crontabs
-r = subprocess.run([\"crontab\", \"-l\"], capture_output=True, text=True)
-if r.returncode == 0:
-    crons.append({\"user\": os.environ.get(\"USER\",\"\"), \"type\": \"user_crontab\", \"content\": r.stdout})
-# System crontabs
-for d in [\"/etc/crontab\", \"/etc/cron.d\", \"/var/spool/cron\"]:
-    if os.path.isfile(d):
-        try: crons.append({\"path\": d, \"type\": \"system\", \"content\": open(d).read()})
-        except: pass
-    elif os.path.isdir(d):
-        for f in glob.glob(d + \"/*\"):
-            try: crons.append({\"path\": f, \"type\": \"system\", \"content\": open(f).read()})
-            except: pass
-print(json.dumps(crons))"'
+sshd_settings() {
+    for f in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*; do
+        [ -f "$f" ] && code_lines "$f" | sed "s|^|$f$TAB|"
+    done
+}
+collect sshd_config "path line" sshd_settings
 
-collect "services" 'python3 -c "
-import subprocess, json
-services = []
-r = subprocess.run([\"systemctl\", \"list-units\", \"--type=service\", \"--all\", \"--no-pager\"], capture_output=True, text=True)
-if r.returncode == 0:
-    for line in r.stdout.strip().split(chr(10)):
-        parts = line.split(None, 4)
-        if len(parts) >= 4 and \".service\" in line:
-            services.append({\"unit\": parts[0].strip(\"●\").strip(), \"load\": parts[1], \"active\": parts[2], \"sub\": parts[3], \"description\": parts[4] if len(parts) > 4 else \"\"})
-else:
-    # macOS fallback
-    r2 = subprocess.run([\"launchctl\", \"list\"], capture_output=True, text=True)
-    for line in r2.stdout.strip().split(chr(10))[1:]:
-        parts = line.split(None, 2)
-        if len(parts) >= 3:
-            services.append({\"pid\": parts[0], \"status\": parts[1], \"label\": parts[2]})
-print(json.dumps(services))"'
+logins() { have last || { missing "no last command"; return; }; last | grep -v '^\([bw]tmp\|$\)' | last_lines 5000; }
+failed_logins() {
+    have lastb || { missing "no lastb command"; return; }
+    $ROOT || { missing "needs root"; return; }
+    lastb 2>/dev/null | grep -v '^\(btmp\|$\)' | last_lines 20000
+}
+who_is_on() { who; }
+collect last_logins "line" logins
+$MAC || collect failed_logins "line" failed_logins      # on macOS they are in auth_log
+collect logged_in_users "line" who_is_on
 
-# ═══════════════════════════════════════════
-# Users & Auth
-# ═══════════════════════════════════════════
+# ---- Command history ---------------------------------------------------------------
 
-collect "users" 'python3 -c "
-import json
-users = []
-for line in open(\"/etc/passwd\"):
-    parts = line.strip().split(\":\")
-    if len(parts) >= 7:
-        users.append({\"name\": parts[0], \"uid\": parts[2], \"gid\": parts[3], \"home\": parts[5], \"shell\": parts[6]})
-print(json.dumps(users))"'
+shell_history() {
+    while IFS="$TAB" read -r u h; do
+        for f in "$h"/.bash_history "$h"/.zsh_history "$h"/.sh_history "$h"/.ash_history "$h"/.zsh_sessions/*.history \
+                 "$h"/.python_history "$h"/.mysql_history "$h"/.psql_history "$h"/.local/share/fish/fish_history; do
+            [ -f "$f" ] || continue
+            [ -L "$f" ] && missing "$f is a link to $(readlink "$f")"
+            [ -r "$f" ] || { missing "$f is not readable"; continue; }
+            awk -v OFS="$TAB" -v u="$u" -v f="$f" "$AWK_TIME"'
+                { gsub(/\t/, " ") }
+                /^#[0-9]+$/ { t = substr($0, 2); next }
+                /^: [0-9]+:[0-9]+;/ { split($2, p, ":"); t = p[1]; sub(/^[^;]*;/, "") }
+                NF { print u, f, FNR, iso(t), $0; t = "" }' "$f"
+        done
+    done < "$TMP/homes" | last_lines 50000
+}
+collect shell_history "user path line_number timestamp command" shell_history
 
-collect "ssh_authorized_keys" 'python3 -c "
-import json, glob, os
-keys = []
-for f in glob.glob(\"/home/*/.ssh/authorized_keys\") + glob.glob(\"/root/.ssh/authorized_keys\"):
-    try:
-        content = open(f).read()
-        keys.append({\"path\": f, \"keys\": content.strip().split(chr(10))})
-    except: pass
-print(json.dumps(keys))"'
+# ---- Slower parts ------------------------------------------------------------------
 
-collect "last_logins" 'last -50 2>/dev/null | python3 -c "
-import sys, json
-print(json.dumps([{\"line\": l.strip()} for l in sys.stdin if l.strip() and not l.startswith(\"wtmp\")]))"'
+HUNT="/tmp /var/tmp /dev/shm /run/shm /home /root /opt /srv /var/www /etc /usr/local /boot"
+$MAC && HUNT="/private/tmp /private/var/tmp /Users/Shared /Library/Application\ Support /usr/local /opt /private/etc"
 
-collect "failed_logins" 'lastb -20 2>/dev/null | python3 -c "
-import sys, json
-print(json.dumps([{\"line\": l.strip()} for l in sys.stdin if l.strip() and not l.startswith(\"btmp\")]))"'
+# find in the folders above, on this disk only, without our own output
+hunt() {
+    eval "set -- $HUNT \"--\" \"\$@\""
+    dirs=; while [ "$1" != -- ]; do [ -d "$1" ] && printf '%s\n' "$1"; shift; done > "$TMP/dirs"; shift
+    $MAC && while IFS="$TAB" read -r u h; do
+        for d in "$h" "$h/Downloads" "$h/Desktop" "$h/Library/Application Support" "$h/Library/LaunchAgents"; do
+            [ -d "$d" ] && printf '%s\n' "$d"
+        done
+    done < "$TMP/homes" > "$TMP/mac_dirs"
+    while read -r d; do limited 120 find "$d" -xdev -path "$WORK" -prune -o "$@" -print 2>/dev/null; done < "$TMP/dirs"
+    # A whole home folder is too big on a Mac: only its top level is walked.
+    $MAC && while read -r d; do
+        case $d in */Users/*/*) depth=4 ;; *) depth=1 ;; esac
+        find "$d" -xdev -maxdepth $depth -path "$WORK" -prune -o "$@" -print 2>/dev/null
+    done < "$TMP/mac_dirs"
+}
 
-# ═══════════════════════════════════════════
-# Logs (auth, syslog)
-# ═══════════════════════════════════════════
+if ! $QUICK; then
+    recent_files() {
+        hunt -type f -mtime -14 | sort -u > "$TMP/recent"
+        describe < "$TMP/recent" | sort -t "$TAB" -k5,5r > "$TMP/recent_info"
+        total=$(wc -l < "$TMP/recent_info" | tr -d ' ')
+        [ "$total" -le 20000 ] || missing "only the newest 20000 of $total files"
+        # Hash what can run and is not huge.
+        head -n 20000 "$TMP/recent_info" > "$TMP/recent_top"
+        awk -F "$TAB" '$3 ~ /x/ && $2 < 100000000 { print $1 }' "$TMP/recent_top" | tee "$TMP/recent_programs" | hashes > "$TMP/sha"
+        join_on "$TMP/sha" 1 < "$TMP/recent_top"
+    }
+    collect recently_modified_files "path size mode owner modified changed sha256" recent_files
 
-if [ "$QUICK" = false ]; then
-    collect "auth_log" 'python3 -c "
-import json, os
-logfiles = [\"/var/log/auth.log\", \"/var/log/secure\"]
-for f in logfiles:
-    if os.path.isfile(f):
-        lines = open(f).readlines()[-2000:]
-        print(json.dumps([{\"line\": l.strip()} for l in lines if l.strip()]))
-        break
-else:
-    print(\"[]\")"'
+    suid_files() {
+        # /usr is where they belong; elsewhere they are the interesting ones.
+        for d in / /tmp /var /home /opt /usr; do
+            [ -d "$d" ] && limited 120 find "$d" -xdev \( -path /proc -o -path /sys -o -path "$WORK" -o -path /System/Volumes \) -prune \
+                -o -type f \( -perm -4000 -o -perm -2000 \) -print 2>/dev/null
+        done | sort -u > "$TMP/suid"
+        describe < "$TMP/suid" > "$TMP/suid_info"
+        hashes < "$TMP/suid" > "$TMP/sha"
+        join_on "$TMP/sha" 1 < "$TMP/suid_info"
+    }
+    collect suid_files "path size mode owner modified changed sha256" suid_files
 
-    collect "syslog_recent" 'python3 -c "
-import json, os
-for f in [\"/var/log/syslog\", \"/var/log/messages\"]:
-    if os.path.isfile(f):
-        lines = open(f).readlines()[-1000:]
-        print(json.dumps([{\"line\": l.strip()} for l in lines if l.strip()]))
-        break
-else:
-    print(\"[]\")"'
+    # Name of the file and the text, so that nothing depends on the format.
+    log_files() {
+        for f in "$@"; do
+            [ -f "$f" ] || continue
+            [ -r "$f" ] || { missing "$f is not readable"; continue; }
+            case $f in *.gz) gzip -dc "$f" ;; *.xz) xz -dc "$f" ;; *.bz2) bzip2 -dc "$f" ;; *) cat "$f" ;; esac 2>/dev/null |
+                tr '\t' ' ' | sed "s|^|$f$TAB|"
+        done
+    }
+    # Oldest first, so that the newest lines are the ones that are kept.
+    oldest_first() { ls -1tr "$@" 2>/dev/null; }
+    auth_log() {
+        if $MAC; then
+            # A day at a time and the newest first, so that a slow Mac loses the
+            # oldest day and not the last hours.
+            for day in 0 1 2; do
+                limited 90 log show --style syslog --info \
+                    --start "$(date -v-$((day + 1))d '+%Y-%m-%d %H:%M:%S+0000')" --end "$(date -v-${day}d '+%Y-%m-%d %H:%M:%S+0000')" \
+                    --predicate 'process IN {"sshd", "sshd-session", "sudo", "su", "screensharingd", "useradd", "sysadminctl"} OR (process == "opendirectoryd" AND eventMessage CONTAINS[c] "authentication failed")' \
+                    2>/dev/null > "$TMP/day$day" || { missing "only the last $((day + 1)) day(s) of the unified log, the oldest one not complete"; break; }
+            done
+            for day in 2 1 0; do
+                [ -f "$TMP/day$day" ] && sed "1d; s/$TAB/ /g; s/^/unified log$TAB/" "$TMP/day$day"
+            done | last_lines 50000
+            return
+        fi
+        set -- $(oldest_first /var/log/auth.log* /var/log/secure*)
+        if [ $# -gt 0 ]; then log_files "$@"
+        elif have journalctl; then
+            journalctl --no-pager -o short-iso --since "-30 days" SYSLOG_FACILITY=4 + SYSLOG_FACILITY=10 2>/dev/null |
+                grep -v '^-- ' | sed "s/^/journal$TAB/"
+        else missing "no auth.log, secure or journal"; fi | last_lines 50000
+    }
+    collect auth_log "file raw" auth_log
+    if ! $MAC; then
+        syslog_recent() {
+            set -- $(oldest_first /var/log/syslog* /var/log/messages*)
+            if [ $# -gt 0 ]; then log_files "$@"
+            elif have journalctl; then
+                journalctl --no-pager -o short-iso --since "-7 days" -p info 2>/dev/null | grep -v '^-- ' | sed "s/^/journal$TAB/"
+            else missing "no syslog, messages or journal"; fi | last_lines 50000
+        }
+        collect syslog_recent "file raw" syslog_recent
+        audit_log() {
+            set -- $(oldest_first /var/log/audit/audit.log*)
+            [ $# -gt 0 ] || { missing "auditd is not in use or its log is not readable"; return; }
+            log_files "$@" | grep -E 'type=(EXECVE|SYSCALL|USER_CMD|USER_AUTH|USER_LOGIN|ADD_USER|DEL_USER|ANOM)' | last_lines 50000
+        }
+        collect audit_log "file raw" audit_log
 
-    collect "bash_history" 'python3 -c "
-import json, glob, os
-histories = []
-for f in glob.glob(\"/home/*/.bash_history\") + glob.glob(\"/root/.bash_history\") + glob.glob(\"/home/*/.zsh_history\"):
-    try:
-        lines = open(f, errors=\"replace\").readlines()[-200:]
-        histories.append({\"path\": f, \"lines\": [l.strip() for l in lines if l.strip()]})
-    except: pass
-print(json.dumps(histories))"'
+        web_logs() {
+            set -- $(oldest_first /var/log/nginx/*access*.log /var/log/apache2/*access*.log /var/log/httpd/*access*log)
+            log_files "$@" | last_lines 100000
+        }
+        ls /var/log/nginx /var/log/apache2 /var/log/httpd >/dev/null 2>&1 || have nginx || have apache2 || have httpd &&
+            collect web_access_log "file raw" web_logs
+    fi
 
-    collect "recently_modified" 'find /tmp /var/tmp /dev/shm /home 2>/dev/null -type f -mtime -3 -ls 2>/dev/null | head -200 | python3 -c "
-import sys, json
-print(json.dumps([{\"entry\": l.strip()} for l in sys.stdin if l.strip()]))"'
+    if $MAC; then
+        downloads() {
+            while IFS="$TAB" read -r u h; do
+                db="$h/Library/Preferences/com.apple.LaunchServices.QuarantineEventsV2"
+                [ -f "$db" ] || continue
+                sqlite3 -readonly -separator "$TAB" "$db" "select '$u', strftime('%Y-%m-%dT%H:%M:%SZ', LSQuarantineTimeStamp + 978307200, 'unixepoch'),
+                    LSQuarantineAgentName, LSQuarantineDataURLString, LSQuarantineOriginURLString from LSQuarantineEvent order by LSQuarantineTimeStamp" 2>/dev/null ||
+                    missing "$db is not readable"
+            done < "$TMP/homes"
+        }
+        collect downloaded_files "user timestamp application url origin" downloads
+        protection() {
+            printf 'system integrity protection\t%s\n' "$(csrutil status 2>&1)"
+            printf 'gatekeeper\t%s\n' "$(spctl --status 2>&1 | tr '\n' ' ')"
+            printf 'disk encryption\t%s\n' "$(fdesetup status 2>&1 | head -n 1)"
+            printf 'firewall\t%s\n' "$(/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate 2>&1)"
+        }
+        collect protection_state "name value" protection
+    else
+        changed_packages() {
+            # Programs that differ from what the package installed ("5" = content).
+            if have dpkg; then limited 240 dpkg --verify
+            elif have rpm; then limited 240 rpm -Va --nomtime
+            else missing "no dpkg or rpm"; return; fi 2>/dev/null |
+                awk -v OFS="$TAB" 'substr($1, 3, 1) == "5" && $2 != "c" { flags = $1; sub(/^[^\/]*/, ""); print $0, flags }'
+        }
+        collect changed_system_files "path flags" changed_packages
+    fi
 fi
 
-# ═══════════════════════════════════════════
-# Installed packages
-# ═══════════════════════════════════════════
+packages() {
+    if $MAC; then
+        for a in /Applications/*.app /Applications/*/*.app; do
+            [ -d "$a" ] && printf '%s\t%s\tapplication\t%s\t%s\n' "$(basename "$a" .app)" \
+                "$(plist "$a/Contents/Info.plist" CFBundleShortVersionString)" "$a" "$(modified "$a")"
+        done
+        for d in /opt/homebrew/Cellar /usr/local/Cellar; do
+            for v in "$d"/*/*; do [ -d "$v" ] && printf '%s\t%s\thomebrew\t%s\t\n' "$(basename "$(dirname "$v")")" "$(basename "$v")" "$v"; done
+        done
+    elif have dpkg-query; then dpkg-query -W -f '${Package}\t${Version}\tdpkg\t\t\n'
+    elif have rpm; then rpm -qa --queryformat '%{NAME}\t%{VERSION}-%{RELEASE}\trpm\t\t%{INSTALLTIME:date}\n'
+    elif have apk; then apk info -v 2>/dev/null | awk -v OFS="$TAB" '{ v = $1; sub(/^.*-[0-9]/, "&", v); n = $1; sub(/-[0-9][^-]*-r[0-9]+$/, "", n); print n, substr($1, length(n) + 2), "apk", "", "" }'
+    elif have pacman; then pacman -Q | awk -v OFS="$TAB" '{ print $1, $2, "pacman", "", "" }'
+    else missing "no known package manager"; fi
+}
+collect installed_software "name version source path installed" packages
 
-collect "installed_packages" 'python3 -c "
-import subprocess, json
-pkgs = []
-# Try dpkg
-r = subprocess.run([\"dpkg\", \"-l\"], capture_output=True, text=True)
-if r.returncode == 0:
-    for line in r.stdout.split(chr(10)):
-        if line.startswith(\"ii\"):
-            parts = line.split(None, 4)
-            if len(parts) >= 3:
-                pkgs.append({\"name\": parts[1], \"version\": parts[2]})
-else:
-    # Try rpm
-    r = subprocess.run([\"rpm\", \"-qa\", \"--queryformat\", \"%{NAME} %{VERSION}\n\"], capture_output=True, text=True)
-    if r.returncode == 0:
-        for line in r.stdout.strip().split(chr(10)):
-            parts = line.split(None, 1)
-            if len(parts) >= 2:
-                pkgs.append({\"name\": parts[0], \"version\": parts[1]})
-    else:
-        # macOS
-        r = subprocess.run([\"brew\", \"list\", \"--versions\"], capture_output=True, text=True)
-        for line in r.stdout.strip().split(chr(10)):
-            parts = line.split(None, 1)
-            if parts:
-                pkgs.append({\"name\": parts[0], \"version\": parts[1] if len(parts) > 1 else \"\"})
-print(json.dumps(pkgs))"'
+# ---- File content, for YARA -----------------------------------------------------------
 
-# ═══════════════════════════════════════════
-# Compress
-# ═══════════════════════════════════════════
-
-echo ""
-echo "  [*] Collection complete"
-
-FILE_COUNT=$(find "$OUTDIR" -name "*.json" | wc -l | tr -d ' ')
-TOTAL_SIZE=$(du -sh "$OUTDIR" 2>/dev/null | awk '{print $1}')
-echo "  [*] Files: $FILE_COUNT artifacts, ${TOTAL_SIZE}"
-
-ZIPFILE="/tmp/${COLLECTION}.zip"
-echo -n "  [*] Compressing..."
-if command -v zip &>/dev/null; then
-    cd /tmp && zip -qr "$ZIPFILE" "$COLLECTION"
-    rm -rf "$OUTDIR"
-    echo " OK"
-elif command -v tar &>/dev/null; then
-    ZIPFILE="/tmp/${COLLECTION}.tar.gz"
-    cd /tmp && tar -czf "$ZIPFILE" "$COLLECTION"
-    rm -rf "$OUTDIR"
-    echo " OK (tar.gz)"
-else
-    echo " no zip/tar available, keeping folder"
-    ZIPFILE="$OUTDIR"
+if $FILES; then
+    copied_files() {
+        mkdir -p "$OUT/files"
+        [ -f "$TMP/recent" ] || hunt -type f -mtime -14 | sort -u > "$TMP/recent"
+        {   # Running programs outside the system folders, and what starts by itself.
+            grep -v '^/\(usr/s\{0,1\}bin\|usr/lib\|usr/libexec\|s\{0,1\}bin\|lib\|System\|snap\|Applications/.*\.app\)/' "$TMP/programs"
+            # Recent files that can run, or are scripts by name.
+            tr '\n' '\0' < "$TMP/recent" | xargs -0 sh -c 'for f do case $f in
+                *.sh|*.py|*.pl|*.rb|*.php|*.jsp|*.jspx|*.asp|*.aspx|*.js|*.jar|*.so|*.dylib|*.ko|*.command|*.scpt|*.bin|*.exe|*.dll|*.ps1) echo "$f" ;;
+                *) [ -x "$f" ] && echo "$f" ;; esac; done; true' sh
+        } | grep -v '/\(node_modules\|site-packages\|\.git\)/' | sort -u > "$TMP/wanted"
+        # The newest first, in case there are too many.
+        describe < "$TMP/wanted" | sort -t "$TAB" -k5,5r | awk -F "$TAB" -v max=$((MAX_MB * 1048576)) '$2 > 0 && $2 <= max' > "$TMP/wanted_info"
+        total=$(wc -l < "$TMP/wanted_info" | tr -d ' ')
+        [ "$total" -le 2000 ] || missing "only 2000 of $total files copied"
+        head -n 2000 "$TMP/wanted_info" > "$TMP/wanted_top"
+        cut -f1 "$TMP/wanted_top" | hashes > "$TMP/sha"
+        join_on "$TMP/sha" 1 < "$TMP/wanted_top" | while IFS="$TAB" read -r path size mode owner changed ctime sha; do
+            [ -n "$sha" ] || continue
+            # Named after the hash. The scanner reads only known extensions.
+            case $path in *.php|*.jsp|*.jspx|*.asp|*.aspx|*.js|*.jar|*.exe|*.dll|*.ps1) ext=${path##*.} ;; *) ext=bin ;; esac
+            [ -f "$OUT/files/$sha.$ext" ] || cp "$path" "$OUT/files/$sha.$ext" 2>/dev/null || { missing "$path could not be copied"; continue; }
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$sha.$ext" "$path" "$size" "$sha" "$owner" "$changed"
+        done
+    }
+    collect collected_files_manifest "stored_as original_path size sha256 owner modified" copied_files
 fi
 
-echo ""
-echo "  ╔══════════════════════════════════════════╗"
-echo "  ║  Collection complete!                     ║"
-echo "  ╚══════════════════════════════════════════╝"
-echo ""
-echo "  Output: $ZIPFILE"
-echo ""
-echo "  Upload this file to the IR Platform dashboard"
-echo "  (Collector tab → Upload Collector Results)"
-echo ""
+# ---- Archive ----------------------------------------------------------------------------
+
+rows "artifact status reason" < "$TMP/log" > "$OUT/collection_log.json"
+
+ARCHIVE="$DEST/$NAME.tar.gz"
+echo
+if ! (cd "$WORK" && tar -czf "$ARCHIVE" "$NAME") || ! gzip -t "$ARCHIVE"; then
+    rm -f "$ARCHIVE"
+    mv "$OUT" "$DEST/$NAME"
+    echo "  [!] The archive could not be written. The results are in $DEST/$NAME" >&2
+    exit 1
+fi
+# Readable by whoever started sudo, and by nobody else.
+[ -n "${SUDO_UID:-}" ] && chown "$SUDO_UID:${SUDO_GID:-0}" "$ARCHIVE" 2>/dev/null
+
+echo "  Finished: $ARCHIVE"
+echo "  SHA-256:  $(echo "$ARCHIVE" | hashes | cut -f2)"
+failed=$(grep -c "${TAB}error${TAB}" "$TMP/log")
+[ "$failed" = 0 ] || echo "  [!] $failed artifact(s) could not be collected; the reasons are in collection_log.json"
+echo
+echo "  Upload it in the IR Platform: Collector > Analyze Collection"

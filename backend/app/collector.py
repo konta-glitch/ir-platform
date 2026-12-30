@@ -26,7 +26,9 @@ import asyncio
 import multiprocessing
 import os
 import re
+import shutil
 import sys
+import tempfile
 import zipfile
 import tarfile
 import io
@@ -57,6 +59,7 @@ SINGLE_ROW_ARTIFACTS = {
     "powershell_history", "local_users", "local_groups", "logon_sessions",
     "browser_history", "recent_files", "installed_software", "hotfixes",
     "recently_modified_files", "defender_mplogs", "collected_files_manifest",
+    "logged_in_users", "protection_state", "defender_detections", "collection_log",
 }
 
 VELO_PASSWORDS = [b"infected", b"password", b"velociraptor", b""]
@@ -599,9 +602,8 @@ class CollectorManager:
 
         if file_path.suffix.lower() == ".zip":
             extracted_data, source_type = self._extract_zip_smart(file_path)
-        elif file_path.name.endswith(".tar.gz") or file_path.suffix == ".gz":
-            extracted_data = self._extract_targz(file_path)
-            source_type = "tar.gz"
+        elif file_path.suffix.lower() in (".gz", ".tgz", ".tar"):
+            extracted_data, source_type = self._extract_targz(file_path)
         elif file_path.suffix.lower() == ".evtx":
             # Used to be read as text, in which no rule can find anything.
             issues: list[str] = []
@@ -971,7 +973,25 @@ class CollectorManager:
         self._parse_device_logs(zf, names, data)
         # Content-scan any file bytes the collection carries.
         self._scan_zip_with_yara(zf, names, data)
+        self._read_collection_log(data)
         return data
+
+    @staticmethod
+    def _read_collection_log(data: dict) -> None:
+        """What our collectors could not get becomes part of the coverage, and
+        copied files get back the name they had on the examined computer."""
+        log = data.pop("collection_log", None)
+        for entry in log if isinstance(log, list) else []:
+            if isinstance(entry, dict) and entry.get("reason"):
+                note_limit(data, str(entry.get("artifact") or "?"), f"collector: {entry['reason']}")
+        manifest = data.get("collected_files_manifest")
+        names = {str(m.get("stored_as")): m["original_path"] for m in manifest or []
+                 if isinstance(m, dict) and m.get("original_path")} if isinstance(manifest, list) else {}
+        for artifact in ("yara_matches", "cobaltstrike_config"):
+            for hit in data.get(artifact) or []:
+                stored = str(hit.get("_source_file") or hit.get("filename") or "").rsplit("/", 1)[-1]
+                if stored in names:
+                    hit["filename"] = names[stored]
 
     def _parse_device_logs(self, zf: zipfile.ZipFile, names: list[str], data: dict) -> None:
         """Turn setupapi.dev.log into an inventory of installed devices."""
@@ -1173,33 +1193,21 @@ class CollectorManager:
         return {"uploaded_files": [{"path": c[1], "size": c[4]} for c in candidates],
                 "binary_files_parsed": read}
 
-    def _extract_targz(self, tar_path: Path) -> dict:
-        """Parse tar.gz archives (Linux collector output)."""
-        data = {}
-        try:
-            with tarfile.open(tar_path, 'r:gz') as tf:
-                for member in tf.getmembers():
-                    if member.isfile() and member.name.endswith(('.json', '.jsonl')):
-                        try:
-                            f = tf.extractfile(member)
-                            if f:
-                                content = f.read().decode('utf-8', errors='replace')
-                                key = PurePosixPath(member.name).stem
-                                if member.name.endswith('.jsonl'):
-                                    rows = [
-                                        json.loads(l)
-                                        for l in content.strip().split('\n')
-                                        if l.strip()
-                                    ]
-                                    if rows:
-                                        data[key] = rows
-                                else:
-                                    data[key] = json.loads(content)
-                        except Exception as e:
-                            logger.warning(f"Could not parse {member.name}: {e}")
-        except Exception as e:
-            data["error"] = str(e)
-        return data
+    def _extract_targz(self, tar_path: Path) -> tuple[dict, str]:
+        """Repack as a ZIP and read that, so that a tar archive gets everything
+        a ZIP gets: event logs, registry, YARA, notes about unreadable files."""
+        with tempfile.TemporaryDirectory(dir=tar_path.parent if os.access(tar_path.parent, os.W_OK) else None) as tmp:
+            repacked = Path(tmp) / "collection.zip"
+            try:
+                with tarfile.open(tar_path, "r:*") as tf, \
+                        zipfile.ZipFile(repacked, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+                    for member in tf:
+                        if member.isfile():
+                            with zf.open(member.name, "w", force_zip64=True) as out:
+                                shutil.copyfileobj(tf.extractfile(member), out, 1 << 20)
+            except (tarfile.TarError, OSError, EOFError) as e:
+                return {"error": f"This archive could not be read: {e}"}, "tar.gz"
+            return self._extract_zip_smart(repacked)
 
     def _read_json(self, path: Path) -> dict:
         """Read a JSON or JSONL file."""

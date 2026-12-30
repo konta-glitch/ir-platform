@@ -123,6 +123,7 @@ class Orchestrator:
             detection_result["findings"], structured_data)
         self.incidents.create(Incident(
             id=incident_id, title=request.title, status=IncidentStatus.TRIAGE,
+            affected_hosts=self._hosts(structured_data),
             severity=analysis.severity, analysis=analysis,
             evidence_integrity=evidence or {}, engine_version=ENGINE_VERSION,
             analyzed_at=datetime.utcnow().isoformat(),
@@ -131,6 +132,14 @@ class Orchestrator:
                 **self._detection_artifacts(detection_result, correlation_result),
             },
         ))
+
+    @staticmethod
+    def _hosts(structured_data: dict) -> list[str]:
+        """The examined computer, as our collectors write it."""
+        info = structured_data.get("system_info")
+        info = info[0] if isinstance(info, list) and info else info
+        host = info.get("hostname") if isinstance(info, dict) else None
+        return [str(host)] if host else []
 
     @staticmethod
     def _detection_artifacts(detection_result: dict, correlation_result: dict) -> dict:
@@ -330,6 +339,7 @@ class Orchestrator:
             analysis      = analysis,
             escalation    = escalation_decision,
             anonymization_mappings = escalation_decision.anonymization_mappings,
+            affected_hosts = self._hosts(structured_data),
             evidence_integrity = evidence or {},
             engine_version = ENGINE_VERSION,
             analyzed_at   = datetime.utcnow().isoformat(),

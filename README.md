@@ -13,7 +13,7 @@ investigation agent.
 ```
 backend/            FastAPI service — analysis pipeline & engines
 frontend/           React + Vite UI
-collectors/         Standalone Windows/Linux artifact collection scripts
+collectors/         Standalone collection scripts for Windows, Linux and macOS
 sigma_rules/        Sigma rules (built-in committed; curated sets fetched)
 scripts/            Setup, install, diagnostic & build helpers
 docs/               Setup guide, validation playbook
@@ -115,6 +115,25 @@ After `git pull`, restart the backend to run the new code (add `--build` with
 ```bash
 docker compose restart backend
 ```
+
+## Collecting from a computer
+
+Download the script on the **Collector** tab (or take it from `collectors/`), run
+it on the examined computer and upload the archive it writes to the current folder.
+
+| System | Command | Needs |
+|---|---|---|
+| Windows | `powershell -ExecutionPolicy Bypass -File ir_collect.ps1` (as Administrator) | PowerShell 5.1 |
+| Linux | `sudo sh ir_collect.sh` | `sh`, `awk`, `tar` |
+| macOS | `sudo sh ir_collect.sh`, with Full Disk Access for Terminal | nothing more |
+
+`-Quick` / `--quick` takes only the live state and persistence. `-CollectFiles` /
+`--collect-files` also copies suspicious files, so that YARA has content to scan.
+Password hashes are never collected, but the archive does hold command history,
+logins and file names: get authorisation first.
+
+What a script could not read is listed in the report under Data Coverage. CI runs
+both scripts on real Windows, Linux and macOS machines and reads the results.
 
 ## Development
 

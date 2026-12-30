@@ -1876,49 +1876,37 @@ function CollectorPanel({ onResult, onLost }) {
           Run on target machine to collect forensic artifacts.
         </p>
 
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginLeft: 34 }}>
-          <a href={`${API}/collector/download/windows`} download style={{
-            display: "flex", flexDirection: "column", alignItems: "center", gap: 8,
-            padding: "20px 16px", borderRadius: 10, textDecoration: "none",
-            background: C.surface2, border: `1px solid ${C.border}`,
-            cursor: "pointer", transition: "border-color .2s",
-          }}
-            onMouseEnter={e => e.currentTarget.style.borderColor = C.accent}
-            onMouseLeave={e => e.currentTarget.style.borderColor = C.border}
-          >
-            <span style={{ fontSize: 28 }}>🪟</span>
-            <span style={{ fontSize: 14, fontWeight: 500, color: C.text }}>Windows Collector</span>
-            <span style={{ fontSize: 11, color: C.dim }}>ir_collect.ps1 — PowerShell</span>
-            <span style={{
-              fontSize: 11, padding: "3px 10px", borderRadius: 6,
-              background: C.accentDim, color: "#fff",
-            }}>Download .ps1</span>
-          </a>
-
-          <a href={`${API}/collector/download/linux`} download style={{
-            display: "flex", flexDirection: "column", alignItems: "center", gap: 8,
-            padding: "20px 16px", borderRadius: 10, textDecoration: "none",
-            background: C.surface2, border: `1px solid ${C.border}`,
-            cursor: "pointer", transition: "border-color .2s",
-          }}
-            onMouseEnter={e => e.currentTarget.style.borderColor = C.accent}
-            onMouseLeave={e => e.currentTarget.style.borderColor = C.border}
-          >
-            <span style={{ fontSize: 28 }}>🐧</span>
-            <span style={{ fontSize: 14, fontWeight: 500, color: C.text }}>Linux / Mac Collector</span>
-            <span style={{ fontSize: 11, color: C.dim }}>ir_collect.sh — Bash</span>
-            <span style={{
-              fontSize: 11, padding: "3px 10px", borderRadius: 6,
-              background: C.accentDim, color: "#fff",
-            }}>Download .sh</span>
-          </a>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 12, marginLeft: 34 }}>
+          {[["windows", "🪟", "Windows", "ir_collect.ps1"],
+            ["linux", "🐧", "Linux", "ir_collect.sh"],
+            ["macos", "🍎", "macOS", "ir_collect.sh"]].map(([os, icon, name, file]) => (
+            <a key={os} href={`${API}/collector/download/${os}`} download style={{
+              display: "flex", flexDirection: "column", alignItems: "center", gap: 8,
+              padding: "20px 16px", borderRadius: 10, textDecoration: "none",
+              background: C.surface2, border: `1px solid ${C.border}`,
+              cursor: "pointer", transition: "border-color .2s",
+            }}
+              onMouseEnter={e => e.currentTarget.style.borderColor = C.accent}
+              onMouseLeave={e => e.currentTarget.style.borderColor = C.border}
+            >
+              <span style={{ fontSize: 28 }}>{icon}</span>
+              <span style={{ fontSize: 14, fontWeight: 500, color: C.text }}>{name}</span>
+              <span style={{
+                fontSize: 11, padding: "3px 10px", borderRadius: 6,
+                background: C.accentDim, color: "#fff",
+              }}>{file}</span>
+            </a>
+          ))}
         </div>
 
         <div style={{ marginTop: 14, marginLeft: 34, padding: "10px 14px", borderRadius: 8, background: C.bg, fontSize: 12, color: C.dim }}>
           <div style={{ fontWeight: 500, color: C.muted, marginBottom: 4 }}>How to run:</div>
-          <div><b>Windows:</b> Right-click → Run as Administrator, or: <code style={{ color: C.text }}>powershell -ExecutionPolicy Bypass -File ir_collect.ps1</code></div>
-          <div style={{ marginTop: 4 }}><b>Linux/Mac:</b> <code style={{ color: C.text }}>chmod +x ir_collect.sh && sudo ./ir_collect.sh</code></div>
-          <div style={{ marginTop: 4 }}><b>Quick mode:</b> Add <code style={{ color: C.text }}>-Quick</code> (Win) or <code style={{ color: C.text }}>--quick</code> (Linux) to skip heavy artifacts</div>
+          <div><b>Windows</b> (PowerShell as Administrator): <code style={{ color: C.text }}>powershell -ExecutionPolicy Bypass -File ir_collect.ps1</code></div>
+          <div style={{ marginTop: 4 }}><b>Linux and macOS:</b> <code style={{ color: C.text }}>sudo sh ir_collect.sh</code></div>
+          <div style={{ marginTop: 4 }}><b>macOS:</b> give Terminal Full Disk Access first (System Settings, Privacy & Security), or some files stay unreadable</div>
+          <div style={{ marginTop: 4 }}><b>Quick:</b> <code style={{ color: C.text }}>-Quick</code> or <code style={{ color: C.text }}>--quick</code> takes the live state and persistence only</div>
+          <div style={{ marginTop: 4 }}><b>YARA:</b> <code style={{ color: C.text }}>-CollectFiles</code> or <code style={{ color: C.text }}>--collect-files</code> also copies suspicious files</div>
+          <div style={{ marginTop: 4 }}>The archive is written to the folder you run it from. It holds personal data.</div>
         </div>
       </Card>
 
@@ -1950,7 +1938,7 @@ function CollectorPanel({ onResult, onLost }) {
                 if (file) { const dt = new DataTransfer(); dt.items.add(file); const inp = e.currentTarget.querySelector("input"); if (inp) { inp.files = dt.files; inp.dispatchEvent(new Event("change", { bubbles: true })); } }
               }}
             >
-              <input type="file" accept=".zip,.tar.gz,.json,.jsonl,.csv,.evtx" onChange={upload}
+              <input type="file" accept=".zip,.tar.gz,.gz,.tgz,.json,.jsonl,.csv,.evtx" onChange={upload}
                 style={{ position: "absolute", inset: 0, opacity: 0, cursor: "pointer" }} />
               <div style={{ fontSize: 20, marginBottom: 4 }}>{uploading ? "⏳" : "📂"}</div>
               <div style={{ fontSize: 12, color: C.muted }}>{uploading ? "Processing..." : "Drop or click"}</div>

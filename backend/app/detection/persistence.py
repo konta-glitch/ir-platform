@@ -13,7 +13,7 @@ AUTORUN_KEY_MARKERS = (
     "\\run", "\\runonce", "\\runservices", "\\winlogon",
     "\\explorer\\shell", "\\policies\\explorer\\run",
     "\\currentversion\\run", "userinit", "\\image file execution",
-    "\\appinit_dlls", "\\shellserviceobjectdelayload",
+    "\\programs\\startup", "\\silentprocessexit", "\\appinit_dlls", "\\shellserviceobjectdelayload",
 )
 
 
@@ -78,3 +78,20 @@ def detect_lnk(engine, key: str, rows: list[dict]) -> None:
                     key, evidence,
                     score=70, mitre="T1547.009",
                 )
+
+
+def detect_wmi_subscriptions(engine, key: str, rows: list[dict]) -> None:
+    """A WMI consumer with a command runs it by itself, without a service or task."""
+    for idx, row in enumerate(rows):
+        command = str(row.get("command") or "")
+        # Windows' own one, present on every computer.
+        if not command or str(row.get("name")) == "SCM Event Log Consumer":
+            continue
+        bad = next((d for p, d, s in SUSPICIOUS_CMDLINE if s in ("critical", "high")
+                    and re.search(p, command, re.IGNORECASE)), "")
+        engine._add_finding(
+            "persistence", "critical" if bad else "high",
+            "WMI subscription runs a command" + (f": {bad}" if bad else ""),
+            f"WMI consumer '{row.get('name')}' runs: {command[:300]}", key,
+            {"row_index": idx, "name": row.get("name"), "command": command[:400]},
+            score=90 if bad else 75, mitre="T1546.003")

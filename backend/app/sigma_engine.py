@@ -677,6 +677,10 @@ class SigmaEngine:
 
         artifacts = [(k, v) for k, v in data.items()
                      if not k.startswith("_") and isinstance(v, list)]
+        # Rules for Windows say nothing about a Linux or macOS computer.
+        info = data.get("system_info")
+        info = info[0] if isinstance(info, list) and info else info
+        unix = isinstance(info, dict) and info.get("os") in ("Linux", "Darwin")
 
         for key, rows in artifacts:
             key_lower = key.lower()
@@ -686,7 +690,8 @@ class SigmaEngine:
                 logger.info(f"Sigma: {key} ({len(rows)} rows) scanned by detection engine, not Sigma")
                 continue
 
-            by_name = [r for r in self.rules if r.applies_to_artifact(key)]
+            by_name = [r for r in self.rules if r.applies_to_artifact(key)
+                       and not (unix and r.product == "windows")]
             by_event: dict[tuple, list] = {}
             by_shape: dict[tuple, list] = {}
 

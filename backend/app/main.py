@@ -126,8 +126,9 @@ async def download_windows_collector():
 
 
 @app.get("/api/collector/download/linux")
+@app.get("/api/collector/download/macos")
 async def download_linux_collector():
-    """Download the Linux/Mac bash IR collector."""
+    """Download the collector for Linux and macOS (one script for both)."""
     path = Path("/app/collectors/ir_collect.sh")
     if not path.exists():
         raise HTTPException(404, "Linux collector not found")
@@ -203,7 +204,7 @@ async def list_collections():
     collections_dir.mkdir(parents=True, exist_ok=True)
     files = []
     for f in sorted(collections_dir.iterdir()):
-        if f.is_file() and f.suffix.lower() in ('.zip', '.tar', '.gz', '.json', '.jsonl', '.evtx'):
+        if f.is_file() and f.suffix.lower() in ('.zip', '.tar', '.gz', '.tgz', '.json', '.jsonl', '.evtx'):
             files.append({
                 "filename": f.name,
                 "path": str(f),

@@ -18,6 +18,7 @@ from __future__ import annotations
 import re
 
 from app.detection.base import SUSPICIOUS_CMDLINE, LOLBINS
+from app.detection.unix import detect_unix_processes, is_unix
 
 # System processes that should only ever run from a specific path — anything
 # else is masquerading (e.g. a malware sample named svchost.exe in Temp).
@@ -62,6 +63,10 @@ def _is_known_good_service(name, path_l: str) -> bool:
 # ── Process detection ──
 
 def detect_processes(engine, key: str, rows: list[dict]) -> None:
+    if is_unix(rows):
+        detect_unix_processes(engine, key, rows)
+        return
+
     # Build PID → name map for parent-child analysis
     pid_map = {}
     for proc in rows:

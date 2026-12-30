@@ -17,6 +17,11 @@
 artifacts:
   - {match: [cobaltstrike_config], class: implant_config}
   - {match: [yara], class: yara}
+  # Linux and macOS
+  - {match: [cron_jobs, systemd_units, launch_items, background_items, shell_profiles], class: startup_entry}
+  - {match: [shell_history], class: shell_history}
+  - {match: [suid_files, changed_system_files], class: file_listing}
+  - {match: [auth_log, syslog, last_logins, web_access_log, audit_log], class: event}
   - {match: [mplog], class: antivirus}
   - {match: [device_install], class: device_install}
   - {match: [evtx, eventlog, sysmon], class: event}      # refined by event id below
@@ -57,12 +62,12 @@ groups:
   # Only what the OS writes BECAUSE a program ran. Shimcache and Amcache are
   # deliberately not here: they show that a file existed. The *_weak groups are
   # not used by any rule; they document what must not count as strong.
-  execution_strong: [prefetch, userassist, bam, process_listing, process_event, srum]
+  execution_strong: [prefetch, userassist, bam, process_listing, process_event, srum, shell_history]
   execution_weak: [amcache, shimcache, lnk, jump_lists, mft, usn_journal, file_listing, registry]
   presence_strong: [mft, file_listing, amcache, shimcache, yara, process_listing, process_event, prefetch, bam, userassist, implant_config, recycle_bin]
   presence_weak: [usn_journal, lnk, jump_lists, registry, service, scheduled_task, shellbags]
   content: [yara, antivirus, known_bad_hash, implant_config]
-  persistence: [registry, service, scheduled_task, persistence_event]
+  persistence: [registry, service, scheduled_task, persistence_event, startup_entry]
   network: [network_connection, network_event, dns, srum]
   program: [process_listing, process_event, prefetch, bam, userassist]
   event_any: [event, process_event, network_event, logon_event, persistence_event, log_cleared, antivirus]

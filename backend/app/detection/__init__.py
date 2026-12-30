@@ -37,6 +37,12 @@ from app.coverage import limits_text
 from app.detection.base import (
     DetectionEngine, ENGINE_VERSION, register_route, register_additional_pass,
 )
+from app.detection.defender import detect_defender_history, detect_protection_state
+from app.detection.persistence import detect_wmi_subscriptions
+from app.detection.unix import (
+    detect_accounts, detect_changed_system_files, detect_kernel_modules, detect_recent_files,
+    detect_shell_history, detect_startup, detect_sudo_rules, detect_suid,
+)
 from app.detection.clustering import _cluster_findings_by_folder
 
 from app.detection.processes import detect_processes, detect_services, detect_tasks
@@ -73,6 +79,20 @@ from app.detection.timestomp import detect_mft
 # broader ones so they don't get swallowed (e.g. "shimcache" before the
 # generic "prefetch|amcache" execution-evidence bucket).
 
+# Linux and macOS (collectors/ir_collect.sh). First, because names such as
+# "shell_profiles" or "launch_items" are more exact than the ones below.
+register_route(["cron_jobs", "systemd_units", "launch_items", "background_items", "shell_profiles"], detect_startup)
+register_route(["shell_history"], detect_shell_history)
+# Only says which file is which copy; the files are in the other lists and YARA reads them.
+register_route(["collected_files_manifest"], lambda engine, key, rows: None)
+register_route(["sudo_rules"], detect_sudo_rules)
+register_route(["kernel_modules"], detect_kernel_modules)
+register_route(["suid_files"], detect_suid)
+register_route(["recently_modified_files"], detect_recent_files)
+register_route(["changed_system_files"], detect_changed_system_files)
+register_route(["protection_state"], detect_protection_state)
+register_route(["defender_detections"], detect_defender_history)
+register_route(["wmi_subscriptions"], detect_wmi_subscriptions)
 register_route(["yara_matches", "yara"], detect_yara_matches)
 register_route(["cobaltstrike_config"], detect_implant_config)
 register_route(["device_install_inventory"], detect_devices)
@@ -97,6 +117,7 @@ register_route(["searchglobs", "matches", "metadata", "upload"], detect_file_ano
 # Additional passes run ALONGSIDE whichever primary route matched, for the
 # same artifact key — auth-pattern analysis runs whenever an eventlog
 # route fires, without replacing detect_eventlogs's own brute-force check.
+register_additional_pass(["users"], detect_accounts)
 register_additional_pass(["evtx", "eventlog", "event", "logon"], detect_auth_patterns)
 register_additional_pass(["evtx", "eventlog", "powershell"], detect_attack_scripts)
 register_additional_pass(["evtx", "eventlog", "sysmon"], detect_event_rules)

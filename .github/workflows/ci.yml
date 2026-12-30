@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
     branches: [main]
 
@@ -36,3 +36,46 @@ jobs:
 
       - name: Run tests
         run: pytest
+
+  # The collectors on real computers, with Windows PowerShell 5.1.
+  collect:
+    name: Collector (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os != 'Windows'
+        run: mkdir out && sudo sh collectors/ir_collect.sh --collect-files -o out
+      - if: runner.os == 'Windows'
+        shell: cmd
+        run: mkdir out && powershell -NoProfile -ExecutionPolicy Bypass -File collectors\ir_collect.ps1 -CollectFiles -MaxFileMB 4 -OutputDir out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: collection-${{ matrix.os }}
+          path: out/
+          retention-days: 1
+          if-no-files-found: error
+
+  read-collections:
+    name: Collections are readable
+    needs: collect
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/download-artifact@v4
+        with:
+          path: collections-ci
+      - run: pip install -r backend/requirements.txt pytest pytest-asyncio
+      - working-directory: backend
+        env:
+          IR_COLLECTIONS: ${{ github.workspace }}/collections-ci
+        run: pytest -s tests/test_collectors.py

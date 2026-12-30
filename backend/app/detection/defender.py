@@ -272,3 +272,42 @@ def detect_mplog_events(engine, key: str, rows: list[dict]) -> None:
                     score=score,
                     mitre="T1567" if is_network_share else "T1204",  # Exfil over Web Service / User Execution
                 )
+
+
+def detect_defender_history(engine, key: str, rows: list[dict]) -> None:
+    """What Defender itself says it found (Get-MpThreatDetection)."""
+    for idx, row in enumerate(rows):
+        if not row.get("threat"):
+            continue
+        engine._add_finding(
+            "malware", "high", f"Defender found: {row['threat']}",
+            f"Defender reported {row['threat']} in {str(row.get('path'))[:300]} "
+            f"({'removed' if row.get('cleaned') else 'not confirmed as removed'}).", key,
+            {"row_index": idx, "path": str(row.get("path") or "")[:400], "timestamp": row.get("time", ""),
+             "process": row.get("process", "")}, score=75, mitre="T1204.002")
+
+
+# (setting, value when protection is off, what that means)
+_OFF = [
+    (r"Defender RealTimeProtectionEnabled", r"^False$", "Defender real-time protection is off", "medium"),
+    (r"^Firewall ", r"^(?:False|0)$", "Windows Firewall is off", "medium"),
+    (r"^system integrity protection$", r"disabled", "macOS System Integrity Protection is off", "high"),
+    (r"^gatekeeper$", r"disabled", "macOS Gatekeeper is off", "medium"),
+]
+_WIDE_EXCLUSION = re.compile(r"^[a-z]:\\?$|\\(?:temp|users|appdata|programdata|public)\\?$|^\.?(?:exe|dll|ps1)$|powershell", re.I)
+
+
+def detect_protection_state(engine, key: str, rows: list[dict]) -> None:
+    for idx, row in enumerate(rows):
+        name, value = str(row.get("name") or ""), str(row.get("value") or "")
+        for setting, off, title, severity in _OFF:
+            if re.search(setting, name, re.I) and re.search(off, value, re.I):
+                engine._add_finding("defense_evasion", severity, title, f"{name}: {value}. It may be off on purpose, "
+                                    "for example because another product took over.", key,
+                                    {"row_index": idx, "name": name, "value": value}, score=50, mitre="T1562.001")
+        if name.startswith("Defender Exclusion"):
+            wide = bool(_WIDE_EXCLUSION.search(value))
+            engine._add_finding("defense_evasion", "high" if wide else "low",
+                                "Defender does not check a whole folder or file type" if wide else "Defender exclusion",
+                                f"{name}: {value}", key, {"row_index": idx, "name": name, "value": value},
+                                score=70 if wide else 20, mitre="T1562.001")
