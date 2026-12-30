@@ -88,12 +88,18 @@ def _shared_loads():
     """json.loads for many similar rows. Field names and short texts that repeat
     are kept once: a list of 850,000 files takes 40% less memory."""
     known: dict[str, str] = {}
+    recent: dict[str, str] = {}     # long texts: the same path several times in a row
 
     def row(pairs):
         out = {}
         for k, v in pairs:
-            if type(v) is str and len(v) < 40:
-                v = known.get(v) or (known.setdefault(v, v) if len(known) < 200_000 else v)
+            if type(v) is str:
+                if len(v) < 40:
+                    v = known.get(v) or (known.setdefault(v, v) if len(known) < 200_000 else v)
+                else:
+                    if len(recent) > 1000:
+                        recent.clear()
+                    v = recent.setdefault(v, v)
             out[sys.intern(k)] = v
         return out
     return json.JSONDecoder(object_pairs_hook=row).decode
@@ -824,10 +830,6 @@ class CollectorManager:
 
         for name in result_files:
             try:
-                content = zf.read(name).decode('utf-8', errors='replace')
-                if not content.strip():
-                    continue
-
                 # Extract artifact name from decoded path
                 decoded = unquote(name).replace("\\", "/")
                 path_parts = PurePosixPath(decoded)
@@ -838,23 +840,28 @@ class CollectorManager:
                 rows = []
                 unreadable = 0
                 loads = _shared_loads()
-                for line in io.StringIO(content):
-                    line = line.strip()
-                    if line:
+                # Line by line: the text of a list of 850,000 files, held next
+                # to its rows, was the highest use of memory of the whole analysis.
+                with zf.open(name) as raw, io.TextIOWrapper(
+                        raw, encoding="utf-8", errors="replace", newline="\n") as content:
+                    for line in content:
+                        line = line.strip()
+                        if not line:
+                            continue
                         try:
                             row = loads(line.lstrip("\ufeff"))
-                            if isinstance(row, dict):
-                                # Track the source file path inside the ZIP
-                                row.setdefault("_source_file", decoded)
-                                rows.append(row)
-                            elif isinstance(row, list):
-                                for r in row:
-                                    if isinstance(r, dict):
-                                        r.setdefault("_source_file", decoded)
-                                rows.extend(row)
                         except json.JSONDecodeError:
                             unreadable += 1
                             continue
+                        if isinstance(row, dict):
+                            # Track the source file path inside the ZIP
+                            row.setdefault("_source_file", decoded)
+                            rows.append(row)
+                        elif isinstance(row, list):
+                            for r in row:
+                                if isinstance(r, dict):
+                                    r.setdefault("_source_file", decoded)
+                            rows.extend(row)
 
                 if rows or unreadable:
                     artifact_name = _unique_key(data, artifact_name, decoded)

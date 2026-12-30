@@ -16,16 +16,3 @@ dissect.regf>=3.14
 
 yara-python>=4.5
 json-repair>=0.30
-
-# ── Intentionally NOT installed ──────────────────────────────────────────
-# sentence-transformers: pulls torch + ~15 nvidia-* CUDA packages + triton
-#   (several GB, ~200s of build time) for GPU runtime this container has no
-#   use for. rag_engine.py falls back to TF-IDF keyword vectors on
-#   ImportError, so RAG keeps working with lower-quality embeddings.
-#   To enable better embeddings, install the CPU wheel explicitly:
-#     pip install --extra-index-url https://download.pytorch.org/whl/cpu \
-#                 torch sentence-transformers
-#
-# chromadb: was listed as a "future" vector store but is imported nowhere in
-#   backend/app. It pulled kubernetes, six opentelemetry-* packages, grpcio,
-#   onnxruntime and PyPika. Re-add when something actually uses it.

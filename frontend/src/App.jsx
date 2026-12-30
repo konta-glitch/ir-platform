@@ -648,6 +648,10 @@ function ReportView({ incidentId, onBack }) {
               else setInvestigation(job.result);
               return;
             }
+          } else if (sr.status === 404) {
+            setInvestigating(false);
+            setInvestigation({ error: "The backend was restarted, so this investigation was interrupted. Start it again." });
+            return;
           }
         } catch {}
         setTimeout(poll, 1500);
@@ -692,10 +696,14 @@ function ReportView({ incidentId, onBack }) {
             }}>{text}</button>
           ))}
         </div>
-        <a href={`${API}/incidents/${incidentId}/report/download`} download
-          style={{ padding: "6px 14px", borderRadius: 8, fontSize: 12, background: C.accentDim, color: "#fff", textDecoration: "none" }}>
-          Download report (.md)
-        </a>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+          {[["html", "Download report (.html)"], ["download", "Download report (.md)"]].map(([path, text]) => (
+            <a key={path} href={`${API}/incidents/${incidentId}/report/${path}`} download
+              style={{ padding: "6px 14px", borderRadius: 8, fontSize: 12, background: C.accentDim, color: "#fff", textDecoration: "none" }}>
+              {text}
+            </a>
+          ))}
+        </div>
       </div>
 
       {report.analysis_state_note && (
@@ -1732,7 +1740,11 @@ function IncidentList({ incidents, onSelect, onDelete }) {
 
 // ── Collector Panel ──
 
-function CollectorPanel({ onResult }) {
+const LOST_JOB = "The analysis was interrupted: the backend stopped and was started again. "
+  + "If detection had already finished, its findings are kept under Incidents, marked “AI analysis interrupted”. "
+  + "For the complete report, start the analysis again.";
+
+function CollectorPanel({ onResult, onLost }) {
   const [uploading, setUploading] = useState(false);
   const [uploadResult, setUploadResult] = useState(null);
   const [collections, setCollections] = useState([]);
@@ -1788,7 +1800,10 @@ function CollectorPanel({ onResult }) {
         finished = true;
         if (es) es.close();
         setPathAnalyzing(false);
-        if (data?.error) {
+        if (data?.lost) {
+          setUploadResult({ error: LOST_JOB });
+          onLost?.();
+        } else if (data?.error) {
           setUploadResult({ error: data.error });
         } else if (data?.result) {
           setUploadResult(data.result);
@@ -1809,8 +1824,11 @@ function CollectorPanel({ onResult }) {
               finish(data);
               return;
             }
+          } else if (r.status === 404) {
+            finish({ lost: true });
+            return;
           }
-        } catch { /* keep polling */ }
+        } catch { /* the backend is not back yet: keep polling */ }
         if (!finished) setTimeout(pollStatus, 2000);
       };
 
@@ -1821,8 +1839,8 @@ function CollectorPanel({ onResult }) {
           let data;
           try { data = JSON.parse(ev.data); } catch { return; }
           errorCount = 0; // healthy message resets error counter
-          setProgress(data);
           if (data.done) finish(data);
+          else setProgress(data);
         };
         es.onerror = () => {
           es.close();
@@ -2280,7 +2298,7 @@ export default function App() {
 
       {tab === 1 && (
         <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
-          <CollectorPanel onResult={handleResult} />
+          <CollectorPanel onResult={handleResult} onLost={fetchIncidents} />
           {result?.analysis && result?.incident_id && <AnalysisView result={result} onOpen={openReport} />}
         </div>
       )}

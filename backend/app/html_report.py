@@ -373,7 +373,7 @@ _TEMPLATE = """<!DOCTYPE html>
   .fbtn {{ font-family:var(--mono); font-size:12px; padding:6px 12px;
     border-radius:20px; border:1px solid var(--line); background:var(--panel2);
     color:var(--ink-dim); cursor:pointer; }}
-  .fbtn.on {{ color:#0d1117; font-weight:700; }}
+  .fbtn.on {{ color:#0d1117; background:var(--accent); font-weight:700; }}
   .finding {{ border:1px solid var(--line); border-left:3px solid var(--sev);
     border-radius:8px; padding:14px 16px; margin-bottom:8px; background:var(--panel2); }}
   .finding-h {{ display:flex; gap:10px; align-items:baseline; }}

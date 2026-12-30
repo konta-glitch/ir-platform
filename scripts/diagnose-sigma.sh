@@ -35,6 +35,6 @@ print('   Match:', m, '(MUST be False)')
 print('   STATUS:', 'PASS - guard works' if not m else 'FAIL - STALE module')
 " 2>/dev/null
 echo ""
-echo "If 1=PASS but 2/3=FAIL: the file is updated but uvicorn did not reload it."
+echo "If 1=PASS but 2/3=FAIL: the file is updated but the backend was not restarted."
 echo "FIX: docker compose restart backend    (forces Python to re-import)"
 echo "If that fails: docker compose down && docker compose up -d --build"

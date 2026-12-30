@@ -22,6 +22,7 @@ from app.orchestrator import Orchestrator
 from app.collector import CollectorManager
 from app.image_analyzer import ImageAnalyzer
 from app.report_generator import generate_report, generate_markdown
+from app.html_report import generate_html
 from app.progress import get_tracker
 from app.structured_logging import setup_logging, get_audit_logger
 from app.evidence_store import EvidenceStore, record_path, safe_filename
@@ -338,7 +339,7 @@ async def stream_job_progress(job_id: str):
                 missing_ticks += 1
                 # Allow ~10s for the job to appear before declaring it gone
                 if missing_ticks > 20:
-                    yield f"data: {json.dumps({'error': 'Job not found'})}\n\n"
+                    yield f"data: {json.dumps({'done': True, 'lost': True, 'error': 'Job not found'})}\n\n"
                     break
                 # Send a heartbeat comment so the connection stays alive
                 yield ": waiting for job\n\n"
@@ -793,4 +794,18 @@ async def download_incident_report(incident_id: str):
         content=md,
         media_type="text/markdown",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/incidents/{incident_id}/report/html")
+async def download_incident_report_html(incident_id: str):
+    """The same report as one HTML file with filters, to open or share."""
+    incident = orchestrator.get_incident(incident_id)
+    if not incident:
+        raise HTTPException(404, "Incident not found")
+
+    from fastapi.responses import HTMLResponse
+    return HTMLResponse(
+        generate_html(generate_report(incident)),
+        headers={"Content-Disposition": f'attachment; filename="IR-{incident.id}-report.html"'},
     )

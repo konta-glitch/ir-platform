@@ -66,7 +66,6 @@ backend/app/
 ├── cloud_escalator.py      # Claude API escalation for knowledge gaps
 ├── anonymizer.py           # PII redaction before any cloud call
 ├── investigation_agent.py  # LLM agent that queries artifacts interactively
-├── rag_engine.py           # Retrieval over artifacts/context
 ├── image_analyzer.py       # Disk/memory image handling
 ├── collector.py            # Server-side collection coordination
 ├── database.py             # SQLite persistence
@@ -109,7 +108,17 @@ docker compose restart backend              # recompile rulesets
 To force an update on next container start without waiting for the 24h
 interval, set `YARA_FORCE_UPDATE=true` / `SIGMA_FORCE_UPDATE=true` in `.env`.
 
+After `git pull`, restart the backend to run the new code (add `--build` with
+`docker compose up -d` if dependencies or the frontend changed):
+
+```bash
+docker compose restart backend
+```
+
 ## Development
+
+Set `IR_RELOAD=true` in `.env` to have the container pick up every code change
+by itself. This stops an analysis that is running.
 
 ```bash
 # Backend

@@ -15,6 +15,8 @@ scan() always returns the exact number of hits plus whether it saw everything.
 """
 from __future__ import annotations
 
+import ctypes
+import gc
 import json
 import logging
 import os
@@ -214,3 +216,33 @@ def write_store(path: Path, structured_data: dict) -> Path:
     os.replace(tmp, path)
     logger.info(f"Agent rows stored: {path.name} ({path.stat().st_size / 1e6:.1f} MB)")
     return path
+
+
+def keep_only_cited(structured_data: dict, findings: list[dict]) -> None:
+    """Let go of all rows except those the findings point to, in place.
+
+    The language model works for minutes to an hour and only needs the cited
+    rows; a large collection held 3.5 GB of memory all that time. Lists keep
+    their length, so row numbers stay valid; other rows become None."""
+    cited: dict[str, set[int]] = {}
+    for f in findings:
+        ev = f.get("evidence") if isinstance(f.get("evidence"), dict) else {}
+        places = [{"artifact": f.get("artifact"), "row_index": ev.get("row_index")},
+                  *(ev.get("places") or []),
+                  *((f.get("evidence_tier") or {}).get("corroborated_by") or [])]
+        for place in places:
+            if isinstance(place.get("row_index"), int):
+                cited.setdefault(place.get("artifact"), set()).add(place["row_index"])
+    rows: list = []
+    for name, rows in _row_artifacts(structured_data).items():
+        kept: list = [None] * len(rows)
+        for i in cited.get(name, ()):
+            if 0 <= i < len(rows):
+                kept[i] = rows[i]
+        structured_data[name] = kept
+    del rows
+    gc.collect()
+    try:        # give it back to the system too (glibc only)
+        ctypes.CDLL(None).malloc_trim(0)
+    except (OSError, AttributeError):
+        pass

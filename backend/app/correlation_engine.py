@@ -231,59 +231,53 @@ class CorrelationEngine:
                 if ts_raw:
                     dt = _parse_timestamp(ts_raw)
                     if dt:
-                        desc = self._describe_event(key, row)
-                        pname = _get(row, ["Name", "name", "Image", "Exe", "ProcessName"]).lower().split("\\")[-1]
-                        events.append({
-                            "timestamp": dt,
-                            "timestamp_str": dt.isoformat(),
-                            "artifact": key,
-                            "row_index": idx,
-                            "description": desc,
-                            "is_finding": (key, idx) in finding_locations,
-                            "is_boot_noise": self._is_boot_noise(key, row),
-                            "is_suspicious_proc": pname in self.SUSPICIOUS_PROC_NAMES,
-                        })
+                        # Only the place of the row. A collection has over a
+                        # million of these; the rest is worked out for the few
+                        # that are shown.
+                        events.append((dt, key, idx))
+
+        def shown(event) -> dict:
+            dt, key, idx = event
+            return {"time": dt.isoformat(), "artifact": key,
+                    "description": self._describe_event(key, data[key][idx])}
 
         # Sort chronologically
-        events.sort(key=lambda e: e["timestamp"])
+        events.sort(key=lambda e: e[0])
 
         # Detect clusters: 3+ events within a 5-minute window
         clusters = []
         window = timedelta(minutes=5)
         i = 0
         while i < len(events):
-            cluster = [events[i]]
             j = i + 1
-            while j < len(events) and (events[j]["timestamp"] - events[i]["timestamp"]) <= window:
-                cluster.append(events[j])
+            while j < len(events) and (events[j][0] - events[i][0]) <= window:
                 j += 1
-            if len(cluster) >= 3:
-                artifact_types = set(e["artifact"] for e in cluster)
+            if j - i >= 3:
+                cluster = events[i:j]
+                artifact_types = set(e[1] for e in cluster)
                 # A burst is only worth reporting if it is ANCHORED by something
                 # genuinely suspicious — a detection finding or a known-bad
                 # process in the window. Raw volume is NOT suspicious: system
                 # boot and bulk service installs produce large clusters of
                 # perfectly normal events. The old "non_boot >= 50%" rule still
                 # flagged those (many uniquely-named services look 'non-boot').
-                non_boot = [e for e in cluster if not e["is_boot_noise"]]
-                has_finding = any(e["is_finding"] for e in cluster)
-                has_suspicious_proc = any(e.get("is_suspicious_proc") for e in cluster)
+                has_finding = any(e[1:] in finding_locations for e in cluster)
                 interesting = (
                     len(artifact_types) >= 2
-                    and len(non_boot) >= 3
-                    and (has_finding or has_suspicious_proc)
+                    and (has_finding or any(self._is_suspicious_proc(data[k][n])
+                                            for _, k, n in cluster))
+                    and sum(not self._is_boot_noise(k, data[k][n]) for _, k, n in cluster) >= 3
                 )
                 if interesting:
                     clusters.append({
-                        "start": cluster[0]["timestamp_str"],
-                        "end": cluster[-1]["timestamp_str"],
+                        "start": cluster[0][0].isoformat(),
+                        "end": cluster[-1][0].isoformat(),
                         "event_count": len(cluster),
                         "artifacts_involved": list(artifact_types),
                         "has_finding": has_finding,
                         "events": [
-                            {"time": e["timestamp_str"], "artifact": e["artifact"],
-                             "description": e["description"], "is_finding": e["is_finding"]}
-                            for e in cluster[:15] if not e["is_boot_noise"]
+                            {**shown(e), "is_finding": e[1:] in finding_locations}
+                            for e in cluster[:15] if not self._is_boot_noise(e[1], data[e[1]][e[2]])
                         ],
                     })
                 i = j
@@ -328,8 +322,7 @@ class CorrelationEngine:
 
         return {
             "timeline": [
-                {"time": e["timestamp_str"], "artifact": e["artifact"],
-                 "description": e["description"]}
+                shown(e)
                 # The report shows the first 200; the agent searches all of these.
                 # `timeline_event_count` says how many there were in total.
                 for e in events[:MAX_TIMELINE_EVENTS]
@@ -357,6 +350,10 @@ class CorrelationEngine:
         "schtasks.exe", "reg.exe", "vssadmin.exe", "ntdsutil.exe",
         "rubeus.exe", "sharphound.exe", "cobaltstrike", "ncat.exe",
     }
+
+    def _is_suspicious_proc(self, row: dict) -> bool:
+        name = _get(row, ["Name", "name", "Image", "Exe", "ProcessName"]).lower()
+        return name.split("\\")[-1] in self.SUSPICIOUS_PROC_NAMES
 
     def _is_boot_noise(self, artifact: str, row: dict) -> bool:
         """True if this row is a normal boot/system process or routine event."""

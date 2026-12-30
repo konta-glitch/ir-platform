@@ -214,6 +214,11 @@ echo "=== Starting IR Platform API ==="
 # the cache guarantees the latest source is what runs.
 find /app -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
 export PYTHONDONTWRITEBYTECODE=1
-# --reload-dir scopes the watcher to the mounted app dir so every .py change
-# (including sigma_engine.py) triggers a clean reload.
-exec uvicorn app.main:app --host 0.0.0.0 --port 8080 --reload --reload-dir /app/app
+# One process, so that Docker sees when it dies and starts it again. With
+# --reload a watcher stayed alive in its place and the API was gone for hours;
+# it also stopped a running analysis whenever a source file changed.
+# For development: IR_RELOAD=true in .env.
+if [ "${IR_RELOAD:-false}" = "true" ]; then
+    exec uvicorn app.main:app --host 0.0.0.0 --port 8080 --reload --reload-dir /app/app
+fi
+exec uvicorn app.main:app --host 0.0.0.0 --port 8080

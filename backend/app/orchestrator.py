@@ -47,6 +47,7 @@ from app.cloud_escalator import CloudEscalator
 from app.detection_engine import DetectionEngine, build_llm_context, ENGINE_VERSION
 from app.sigma_engine import SigmaEngine
 from app.correlation_engine import CorrelationEngine
+from app.row_store import keep_only_cited
 from app.structured_logging import PipelineTracer, get_audit_logger
 from app.services import AgentService, EscalationService, IncidentService, PipelineService
 
@@ -227,6 +228,14 @@ class Orchestrator:
         self._save_findings_early(incident_id, request, structured_data,
                                   detection_result, correlation_result, evidence)
 
+        # Every row goes to disk for the agent now; from here on only the rows
+        # that findings point to are needed.
+        _progress("detection", "Saving all rows for the investigation agent")
+        with tracer.stage("save_rows"):
+            agent_rows = await self.agent.save_rows(incident_id, structured_data)
+            await asyncio.to_thread(
+                keep_only_cited, structured_data, detection_result["findings"])
+
         # ── Step 1c: A second examiner tries to refute the serious ones ───────
 
         review_summary: dict = {}
@@ -300,15 +309,7 @@ class Orchestrator:
             except Exception as exc:
                 logger.warning(f"Narrative pass failed: {exc}")
         narrative = gate_narrative(narrative, detection_result["findings"])
-        # ── RAG indexing — enable semantic search on this incident's findings ──
-        try:
-            from app.rag_engine import get_engine
-            rag = get_engine(str(incident_id))
-            if not rag.is_indexed:
-                rag.index_findings(detection_result["findings"])
-                logger.info(f"RAG: indexed {rag.finding_count} findings for {incident_id}")
-        except Exception as exc:
-            logger.warning(f"RAG indexing skipped: {exc}")
+
         # ── Step 4: Merge findings + severity rollup ───────────────────────────
 
         analysis = IncidentService.elevate_severity(analysis, detection_result)
@@ -345,7 +346,7 @@ class Orchestrator:
         # ── Step 6: Persist agent data ─────────────────────────────────────────
 
         agent_blob = {
-            "structured_data":  await self.agent.save_rows(incident_id, structured_data),
+            "structured_data":  agent_rows,
             "detection_result": detection_result,
             "correlation_result": correlation_result,
         }

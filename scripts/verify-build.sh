@@ -77,4 +77,4 @@ print('   STATUS:', 'PASS - FP fix active' if len(bad) == 0 else 'FAIL - sigma_e
 echo ""
 echo "If check 4 shows FAIL: the container is running an OLD sigma_engine.py."
 echo "Force a clean restart:  docker compose down && docker compose up -d --build"
-echo "Code is volume-mounted + uvicorn --reload, but a clean restart guarantees reload."
+echo "Code is volume-mounted: after an update run  docker compose restart backend"

@@ -55,7 +55,6 @@ def _collection(tmp_path):
 
 def test_upload_to_report(client, tmp_path):
     import app.main as main
-    from app.html_report import generate_html
     with open(_collection(tmp_path), "rb") as fh:
         r = client.post("/api/collector/upload", files={"file": ("../../case.zip", fh)},
                         data={"allow_cloud": "false"}).json()
@@ -78,7 +77,9 @@ def test_upload_to_report(client, tmp_path):
     for heading in ("## Evidence Integrity", "Evidence strength", "Not complete"):
         assert heading in md
     assert "no sampling, no caps" not in md
-    page = generate_html(rep)
+    html = client.get(f"/api/incidents/{inc}/report/html")
+    assert f"IR-{inc}-report.html" in html.headers["content-disposition"]
+    page = html.text
     assert XSS not in page and "${esc(f.title)}" in page
 
     source = main.orchestrator.agent._rows(inc, main.orchestrator.agent._data[inc])
