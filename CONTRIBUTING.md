@@ -1,24 +1,20 @@
 # Contributing
 
 This codebase is built to grow by **adding files, not editing core ones**.
-Three extension points cover almost everything. Each is a single-file change.
+Three extension points cover almost everything.
 
 ---
 
-## 1. Add a new artifact parser (plugin)
+## 1. Add a new artifact parser
 
-When you have a new data source (MFT, Prefetch, Browser history, Registry…).
+When you have a new data source (Jump Lists, Prefetch, a new log format…).
 
-1. Create `backend/app/plugins/<name>_plugin.py`.
-2. Subclass `AnalyzerPlugin` and implement the contract (see
-   `plugins/__init__.py` for the abstract base):
-   - `can_handle(raw)` → bool
-   - `analyze(raw)` → `list[Artifact]`
-3. Register it in `PluginRegistry.default()`.
-
-Emit the unified `Artifact` model (`app/models.py`) — that's what lets
-detection, correlation, and Sigma stay source-agnostic. Do **not** add
-special cases downstream.
+1. Write a function that turns the file into a list of rows (`dict`). Put it in
+   its own module if it is more than a few lines.
+2. Call it from `CollectorManager` in `backend/app/collector.py` and store the
+   rows in the collected data under an artifact key.
+3. Call `note_limit()` if anything is skipped or shortened, and list the new
+   key in `backend/app/knowledge/tiering.yaml`.
 
 ## 2. Add a new detector
 
@@ -77,16 +73,16 @@ pytest
 
 CI runs the same suite on every push and PR (`.github/workflows/ci.yml`).
 The current tests are intentionally lightweight smoke + registry checks:
-every module must import, and the detection/plugin registries must stay
-well-formed. When you add a detector or plugin, the registry tests already
-assert it's wired correctly — add a focused behaviour test for the new
+every module must import, and the detection registry must stay
+well-formed. When you add a detector, the registry test already
+asserts it's wired correctly — add a focused behaviour test for the new
 detection logic itself.
 
 ## Before opening a PR
 
 - [ ] `pytest` passes (from `backend/`)
 - [ ] `./scripts/verify-build.sh` passes
-- [ ] New parser/detector/route is a single-file addition where possible
+- [ ] New detector/route is a single-file addition where possible
 - [ ] A parser that skips or shortens data calls `note_limit()`
 - [ ] New artifact types are listed in `backend/app/knowledge/tiering.yaml`
 - [ ] Rule changes checked with `scripts/accuracy.py` (see `docs/ACCURACY.md`)
@@ -98,4 +94,4 @@ detection logic itself.
 ## Branch & commit conventions
 
 - Branches: `feat/…`, `fix/…`, `chore/…`, `docs/…`
-- Keep commits scoped and described in the imperative ("add MFT plugin").
+- Keep commits scoped and described in the imperative ("add MFT parser").

@@ -129,12 +129,6 @@ class IncidentService:
             logger.warning(f"Could not delete incident from DB: {exc}")
         return existed
 
-    def count(self) -> int:
-        try:
-            return self._db.count_incidents()
-        except Exception:
-            return len(self._incidents)
-
     # ── Severity rollup ──
 
     @staticmethod

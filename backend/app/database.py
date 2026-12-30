@@ -123,11 +123,6 @@ class Database:
             self._conn.execute("DELETE FROM agent_data WHERE incident_id = ?", (incident_id,))
             self._conn.commit()
 
-    def count_incidents(self) -> int:
-        with self._lock:
-            row = self._conn.execute("SELECT COUNT(*) AS c FROM incidents").fetchone()
-        return row["c"] if row else 0
-
     # ── Agent data (large blobs, loaded on demand) ──
 
     def save_agent_data(self, incident_id: str, agent_data: dict):

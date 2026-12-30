@@ -22,8 +22,7 @@ from app.orchestrator import Orchestrator
 from app.collector import CollectorManager
 from app.image_analyzer import ImageAnalyzer
 from app.report_generator import generate_report, generate_markdown
-from app.html_report import generate_html
-from app.progress import get_tracker, STAGES
+from app.progress import get_tracker
 from app.structured_logging import setup_logging, get_audit_logger
 from app.evidence_store import EvidenceStore, record_path, safe_filename
 from app.evidence_store import verify as verify_record
@@ -92,20 +91,6 @@ async def health_check():
     )
 
 
-@app.get("/api/stats")
-async def platform_stats():
-    """Platform statistics including persisted incident count."""
-    try:
-        incident_count = orchestrator.db.count_incidents()
-    except Exception:
-        incident_count = len(orchestrator.incidents)
-    return {
-        "incidents_stored": incident_count,
-        "sigma_rules": orchestrator.sigma.rule_count(),
-        "persistence": "sqlite",
-    }
-
-
 # ══════════════════════════════════════════════════
 # Analysis
 # ══════════════════════════════════════════════════
@@ -124,20 +109,6 @@ async def analyze_data(request: AnalyzeRequest):
     except Exception as e:
         logger.error(f"Analysis failed: {e}", exc_info=True)
         raise HTTPException(500, f"Analysis error: {e}")
-
-
-@app.post("/api/anonymize")
-async def anonymize_only(raw_data: str, use_llm: bool = True):
-    """Anonymize raw text (without analysis)."""
-    result = await orchestrator.anonymizer.anonymize(raw_data, use_llm=use_llm)
-    return {
-        "anonymized_text": result.anonymized_text,
-        "mappings_count": len(result.mappings),
-        "mappings": [m.model_dump() for m in result.mappings],
-        "model_used": result.model_used,
-        "complete": result.complete,
-        "warnings": result.warnings,
-    }
 
 
 # ══════════════════════════════════════════════════
@@ -435,12 +406,6 @@ async def get_job_status(job_id: str):
     return payload
 
 
-@app.get("/api/pipeline/stages")
-async def get_pipeline_stages():
-    """Return the pipeline stage definitions for the UI."""
-    return {"stages": [{"key": k, "label": l, "weight": w} for k, l, w in STAGES]}
-
-
 # ══════════════════════════════════════════════════
 # Investigation Agent — LLM-driven interactive analysis
 # ══════════════════════════════════════════════════
@@ -568,33 +533,6 @@ async def reload_sigma_rules():
     """Reload Sigma rules from the ./sigma_rules/ folder."""
     count = orchestrator.sigma.load_rules()
     return {"status": "reloaded", "rule_count": count}
-
-
-# ══════════════════════════════════════════════════
-# Audit log + diagnostics
-# ══════════════════════════════════════════════════
-
-@app.get("/api/audit")
-async def get_audit_log(limit: int = 100, event: str | None = None):
-    """Read recent audit log records (newest first)."""
-    from app.structured_logging import get_audit_logger
-    a = get_audit_logger()
-    return {
-        "records": a.read_recent(limit=limit, event_filter=event),
-        "stats": a.stats(),
-    }
-
-
-@app.get("/api/incidents/{incident_id}/trace")
-async def get_incident_trace(incident_id: str):
-    """Get the detailed pipeline execution trace for an incident."""
-    incident = orchestrator.get_incident(incident_id)
-    if not incident:
-        raise HTTPException(404, "Incident not found")
-    trace = incident.raw_artifacts.get("pipeline_trace")
-    if not trace:
-        raise HTTPException(404, "No trace recorded for this incident")
-    return trace
 
 
 # ══════════════════════════════════════════════════
@@ -797,14 +735,6 @@ async def verify_evidence(incident_id: str):
     return result
 
 
-@app.post("/api/incidents/{incident_id}/deanonymize")
-async def deanonymize_report(incident_id: str):
-    result = orchestrator.deanonymize_report(incident_id)
-    if not result:
-        raise HTTPException(404, "Incident not found or no analysis")
-    return result
-
-
 @app.post("/api/incidents/{incident_id}/escalation/approve")
 async def approve_escalation(incident_id: str):
     """Send unresolved knowledge gaps to Claude for answers.
@@ -864,52 +794,3 @@ async def download_incident_report(incident_id: str):
         media_type="text/markdown",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
-
-
-@app.get("/api/incidents/{incident_id}/report/html")
-async def get_incident_report_html(incident_id: str, download: bool = False):
-    """Render the incident report as a styled, self-contained HTML document.
-
-    Same data as the Markdown/JSON report, but as a single shareable file with
-    an executive/technical toggle and client-side finding filters. Pass
-    ?download=true to get it as an attachment instead of inline.
-    """
-    incident = orchestrator.get_incident(incident_id)
-    if not incident:
-        raise HTTPException(404, "Incident not found")
-
-    from fastapi.responses import HTMLResponse, Response
-    report = generate_report(incident)
-    page = generate_html(report)
-    if download:
-        return Response(
-            content=page,
-            media_type="text/html",
-            headers={"Content-Disposition": f'attachment; filename="IR-{incident_id}-report.html"'},
-        )
-    return HTMLResponse(content=page)
-@app.get("/api/incidents/{incident_id}/search")
-async def rag_search(incident_id: str, q: str, top_k: int = 15):
-    """Semantic search over incident findings."""
-    from app.rag_engine import get_engine
-    engine = get_engine(incident_id)
-    if not engine.is_indexed:
-        raise HTTPException(404, "Findings not indexed yet — run analysis first")
-    results = engine.search(q, top_k=top_k)
-    return {"query": q, "results": results, "total": len(results)}
-
-
-@app.post("/api/incidents/{incident_id}/ask")
-async def rag_ask(incident_id: str, body: dict):
-    """RAG: answer a natural-language question grounded in incident findings."""
-    from app.rag_engine import get_engine
-    from app.lm_client import get_lm_client
-    question = body.get("question", "")
-    if not question:
-        raise HTTPException(400, "question field required")
-    engine = get_engine(incident_id)
-    if not engine.is_indexed:
-        raise HTTPException(404, "Findings not indexed yet — run analysis first")
-    lm = get_lm_client()
-    answer = await engine.query_llm(question, lm)
-    return {"question": question, "answer": answer}

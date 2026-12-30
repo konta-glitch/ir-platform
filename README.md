@@ -26,15 +26,7 @@ backend/app/
 ├── main.py                 # FastAPI routes (thin — delegates to orchestrator)
 ├── orchestrator.py         # Pipeline coordinator (thin — delegates to services)
 ├── services.py             # Domain services: Incident, Pipeline, Escalation, Agent
-├── models.py               # Pydantic models incl. unified Artifact model
-│
-├── plugins/                # Artifact analyzer plugins (one parser per file)
-│   ├── __init__.py         #   AnalyzerPlugin contract + PluginRegistry
-│   ├── process_plugin.py
-│   ├── network_plugin.py
-│   ├── event_plugin.py
-│   ├── filesystem_plugin.py
-│   └── persistence_plugin.py
+├── models.py               # Pydantic models
 │
 ├── detection/              # Modular forensic detection engine
 │   ├── base.py             #   DetectionEngine core + routing table
@@ -138,14 +130,11 @@ Diagnostics: `./scripts/diagnose.sh` (general) and
 
 - **Thin orchestrator** — `orchestrator.py` only sequences calls; all logic
   lives in `services.py` and the engine modules.
-- **Plugin-based artifact parsing** — new collectors (MFT, Prefetch, Browser…)
-  implement `AnalyzerPlugin` and register in `PluginRegistry`, with zero
-  changes to the detection/correlation pipeline.
+- **One place for parsing** — `collector.py` turns every file of a collection
+  into rows under an artifact key; detection only ever sees those rows.
 - **Routing-table detection** — each detector is one file exposing
   `detect_*(engine, key, rows)`, wired in via a single `register_route(...)`
   call. `base.py`'s dispatch loop never changes as detectors are added.
-- **Unified `Artifact` model** — every parser emits the same normalized shape,
-  so correlation and Sigma evaluation don't special-case data sources.
 - **Cloud-boundary anonymization only** — see the note at the top. If the local
   LLM cannot finish the anonymization, nothing is sent.
 - **Severity is not proof** — severity says how bad it would be; the evidence
@@ -155,5 +144,5 @@ Diagnostics: `./scripts/diagnose.sh` (general) and
 - **No silent gaps** — a parser that skips or shortens anything calls
   `note_limit()`, and the report says so.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for how to add a detector, a plugin,
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to add a detector, a parser,
 or an API route.

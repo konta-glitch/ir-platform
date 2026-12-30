@@ -71,49 +71,6 @@ class AuditLogger:
             logging.getLogger(__name__).warning(f"Audit write failed: {e}")
         return record_id
 
-    def read_recent(self, limit: int = 100,
-                    event_filter: str | None = None) -> list[dict]:
-        """Read recent audit records, newest first."""
-        if not self.path.exists():
-            return []
-        records = []
-        try:
-            with open(self.path) as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        rec = json.loads(line)
-                        if event_filter and rec.get("event") != event_filter:
-                            continue
-                        records.append(rec)
-                    except json.JSONDecodeError:
-                        continue
-        except Exception:
-            pass
-        return list(reversed(records))[:limit]
-
-    def stats(self) -> dict:
-        """Summary statistics of the audit log."""
-        if not self.path.exists():
-            return {"total_events": 0}
-        counts: dict[str, int] = {}
-        total = 0
-        try:
-            with open(self.path) as f:
-                for line in f:
-                    if line.strip():
-                        try:
-                            ev = json.loads(line).get("event", "unknown")
-                            counts[ev] = counts.get(ev, 0) + 1
-                            total += 1
-                        except json.JSONDecodeError:
-                            continue
-        except Exception:
-            pass
-        return {"total_events": total, "by_type": counts}
-
 
 # ── Debug trace ──
 

@@ -633,19 +633,3 @@ class Orchestrator:
     def delete_incident(self, incident_id: str) -> bool:
         self.agent.evict(incident_id)
         return self.incidents.delete(incident_id)
-
-    def deanonymize_report(self, incident_id: str) -> dict | None:
-        incident = self.incidents.get(incident_id)
-        if not incident or not incident.analysis:
-            return None
-        return {
-            "incident_id": incident_id,
-            "deanonymized_summary": self.anonymizer.deanonymize(
-                incident.analysis.summary, incident.anonymization_mappings
-            ),
-            "deanonymized_enrichments": [
-                self.anonymizer.deanonymize(e, incident.anonymization_mappings)
-                for e in incident.analysis.cloud_enrichments
-            ],
-            "mappings": [m.model_dump() for m in incident.anonymization_mappings],
-        }

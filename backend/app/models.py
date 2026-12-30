@@ -2,8 +2,6 @@
 Domain models for the IR Platform.
 
 Key additions vs original:
-  - Artifact: unified model for all forensic artifacts (replaces raw dicts)
-  - ArtifactType: typed enum replacing string literals scattered across code
   - Incident.engine_version: audit trail — which engine version produced findings
   - All enums centralised here to avoid circular imports
 """
@@ -44,46 +42,6 @@ class DataType(str, Enum):
     USERS      = "users"
     SOFTWARE   = "software"
     MIXED      = "mixed"
-
-
-class ArtifactType(str, Enum):
-    """Canonical artifact types emitted by all parsers/plugins."""
-    PROCESS    = "process"
-    NETWORK    = "network"
-    FILE       = "file"
-    REGISTRY   = "registry"
-    SERVICE    = "service"
-    TASK       = "task"
-    USER       = "user"
-    EVENT      = "event"
-    PREFETCH   = "prefetch"
-    MFT        = "mft"
-    BROWSER    = "browser"
-    UNKNOWN    = "unknown"
-
-
-# ── Unified Artifact model ─────────────────────────────────────────────────────
-
-class Artifact(BaseModel):
-    """
-    Normalised forensic artifact — the single data format every plugin produces
-    and every detection/correlation rule consumes.
-
-    This is the core of the plugin system: parsers (EVTX, MFT, Prefetch, …)
-    convert raw data into Artifact objects.  Detection and correlation engines
-    work exclusively on Artifacts, so new parsers need zero changes to the
-    engine layer.
-    """
-    id:         str = ""
-    type:       ArtifactType = ArtifactType.UNKNOWN
-    source:     str  = ""          # which collector/plugin produced this
-    timestamp:  str  = ""          # ISO-8601 or empty
-    host:       str  = ""
-    attributes: dict[str, Any] = {}  # type-specific payload
-
-    # Lineage / audit
-    collector_version: str = ""
-    parsed_at:         str = Field(default_factory=lambda: datetime.utcnow().isoformat())
 
 
 # ── Anonymisation ──────────────────────────────────────────────────────────────
