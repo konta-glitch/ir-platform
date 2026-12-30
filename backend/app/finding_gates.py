@@ -14,6 +14,7 @@ The implementation is our own.
   check_verdict / finalize_verdict  — the agent's final verdict
   unknown_ids / mark_unknown_ids    — finding ids that do not exist
   overclaims / mark_overclaims      — sentences that say more than the evidence
+  check_analysis_text               — the summary of the LLM analysis
   gate_narrative                    — the LLM-written attack narrative
   ground_analysis                   — IOCs and techniques from the LLM analysis
   timeline_from_findings            — event times, taken from the evidence only
@@ -80,7 +81,8 @@ _SENTENCE = re.compile(r"[^\n]+?(?:[.!?](?=[\s\"')*]|$)|(?=\n|$))")
 _PLAN = r"(?! (?:\w+ )?(?:scripts?|tools?|setup|attempts?|intent|capabilit\w+)\b)"
 _DATA_LEFT = (rf"(?:(?<!to )exfiltrat\w*\b{_PLAN}|(?:data|financial|credential) theft\b{_PLAN}|"
               r"stolen|theft of)")
-_SURE = r"(?:confirm(?:s|ed|ing)?|(?:well[- ])?prove[ns]?|proven|definitive(?:ly)?|undeniabl[ey])"
+# "logs only confirm that the script was set up to ..." limits the claim.
+_SURE = r"(?:(?<!only )confirm(?:s|ing)?|confirmed|(?:well[- ])?prove[ns]?|proven|definitive(?:ly)?|undeniabl[ey])"
 # "confirmed data exfiltration", "the exfiltration is well-proven"
 _SURE_LEFT = re.compile(rf"\b{_SURE}\b[^.;]{{0,60}}\b{_DATA_LEFT}|\b{_DATA_LEFT}\b[^.;]{{0,60}}\b{_SURE}\b", re.I)
 # "exfiltrated", "stole", "sent the data to": told as something that happened
@@ -88,7 +90,12 @@ _DID_LEAVE = re.compile(
     r"\b(?:exfiltrated|stole|stolen|(?:active|successful|ongoing)(?:ly)? (?:\w+ )?exfiltrat\w+\b" + _PLAN + r"|"
     r"(?:sent|uploaded|transmitted|leaked)\b[^.;]{0,50}\b(?:data|history|credentials|passwords|records)|"
     r"(?:data|history|credentials|passwords|records)\b[^.;]{0,40}\b(?:was|were|been) "
-    r"(?:sent|uploaded|transmitted|leaked))\b", re.I)
+    r"(?:sent|uploaded|transmitted|leaked)|"
+    # "the activity includes exfiltrating ...", but not "a script for exfiltrating ..."
+    r"exfiltrates|(?<!for )(?<!of )(?<!at )exfiltrating|"
+    r"(?:involv|includ)\w+ (?:\w+ ){0,3}exfiltration\b" + _PLAN + r"|"
+    r"(?:result\w* in|le(?:d|ads|ading) to|followed by) (?:\w+ ){0,3}exfiltration\b" + _PLAN + r"|"
+    r"exfiltration\b[^.;,]{0,60}\b(?:occurred|took place|succeeded|was successful))\b", re.I)
 _SECRETS = re.compile(r"\b(?:credentials?|passwords?|session tokens?)\b", re.I)
 _TAKEN = re.compile(rf"\b(?:{_DATA_LEFT}|(?<!to )steal\w*|stole|(?<!to )harvest\w*\b{_PLAN}|"
                     r"(?:credentials?|passwords?) (?:was|were|are|is|been) compromised)\b", re.I)
@@ -102,6 +109,13 @@ _DENIED = re.compile(
     r"(?:\w+ )?(?:confirm|prove))\b|n't\b", re.I)
 _LEFT_IDS = ("T1041", "T1048", "T1567", "T1020", "T1537")
 _SECRET_IDS = ("T1003", "T1110", "T1539", "T1552", "T1555", "T1558")
+
+
+def _hedges(sentence: str, claim: re.Match) -> bool:
+    """A hedge before the claim or in the same clause. One further on is about
+    something else: "exfiltrating data to a bot, then running scripts designed to ..."."""
+    rest = re.split(r"[,;:]", sentence[claim.end():], maxsplit=1)[0]
+    return bool(_HEDGED.search(sentence[:claim.end()] + rest))
 
 
 def _proved(findings: list[dict], techniques: tuple[str, ...]) -> bool:
@@ -124,15 +138,17 @@ def overclaims(text: str, findings: list[dict]) -> list[tuple[str, str]]:
     out = []
     for match in _SENTENCE.finditer(text or ""):
         sentence = match.group().strip()
-        denied, hedged = _DENIED.search(sentence), _HEDGED.search(sentence)
+        denied = _DENIED.search(sentence)
         problems = []
-        told = _SURE_LEFT.search(sentence) or (not hedged and _DID_LEAVE.search(sentence))
+        told = _SURE_LEFT.search(sentence) or next(
+            (m for m in _DID_LEAVE.finditer(sentence) if not _hedges(sentence, m)), None)
         # "Confirmed exfiltration, but no finding proves it" is still wrong: only
         # a denial before or inside the claim takes it back.
         if not left and told and not _DENIED.search(sentence[:told.end()]):
             problems.append("no finding proves that data left the computer")
-        if (not denied and not secrets and _SECRETS.search(sentence) and _TAKEN.search(sentence)
-                and (not hedged or _CERTAIN.search(sentence))):
+        if (not denied and not secrets and _SECRETS.search(sentence)
+                and any(_CERTAIN.search(sentence) or not _hedges(sentence, m)
+                        for m in _TAKEN.finditer(sentence))):
             problems.append("no finding proves that credentials were taken")
         cited = [i for i in _ID_RE.findall(sentence) if tiers.get(i)]
         if (not denied and not problems and cited and _CERTAIN.search(sentence)
@@ -151,6 +167,14 @@ def mark_overclaims(text: str, findings: list[dict]) -> tuple[str, int]:
     for sentence, problem in found.items():
         text = text.replace(sentence, f"{sentence} [Overstated: {problem}.]")
     return text, len(found)
+
+
+def check_analysis_text(analysis, findings: list[dict]) -> int:
+    """Label what the summary of the analysis still overstates."""
+    analysis.summary, first = mark_overclaims(analysis.summary, findings)
+    analysis.confidence_explanation, second = mark_overclaims(
+        analysis.confidence_explanation, findings)
+    return first + second
 
 
 # ── Agent verdict ─────────────────────────────────────────────────────────

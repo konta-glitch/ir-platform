@@ -352,6 +352,7 @@ class EscalationService:
         data_type: str,
         allow_cloud: bool,
         cloud_threshold: float,
+        findings: list[dict] | None = None,
     ) -> tuple[AnalysisResult, EscalationDecision]:
         """Three-pass: local → focused local → cloud (if needed)."""
 
@@ -362,6 +363,9 @@ class EscalationService:
             context=context,
             data_type=data_type,
         )
+        # Before the next passes, which use the summary as context.
+        if findings:
+            await self._local.correct_analysis_text(analysis, findings)
         escalation = EscalationDecision(total_gaps_found=len(gaps))
 
         if not gaps:

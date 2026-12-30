@@ -62,7 +62,7 @@ hosts and addresses. Quote them exactly as they appear.
 
 Perform a thorough analysis and return ONLY a JSON object with this structure:
 {
-  "summary": "2-3 sentence executive summary of what happened",
+  "summary": "2-4 sentence executive summary: what the findings show and what is still unproven",
   "severity": "critical|high|medium|low|info",
   "severity_justification": "why you chose this severity",
 
@@ -127,6 +127,11 @@ IMPORTANT RULES:
   IP, or absence of any legitimate business justification in the context provided.
   Without that corroboration, set malicious:false and confidence below 0.5, with
   confidence_reason noting it requires verification against IT asset records.
+- The summary may not say more than the findings show. A finding marked CONFIRMED may be
+  stated as fact; LIKELY needs "likely"; SUSPECTED and UNCONFIRMED are open questions.
+- A script that is set up to send data does not prove that data was sent or that passwords
+  were taken. Write "set up to send" unless a finding shows the result, and say in the
+  summary what is still unproven.
 - Respond ONLY with the JSON object, no markdown fences, no preamble."""
 
 
@@ -391,13 +396,26 @@ class LocalAnalyzer:
                 logger.warning(f"Narrative synthesis failed, keeping sections: {e}")
         return await self._correct_overclaims(merged, findings)
 
-    async def _correct_overclaims(self, narrative: dict, findings: list[dict]) -> dict:
+    async def correct_analysis_text(self, analysis: AnalysisResult, findings: list[dict]) -> None:
+        """Reword, then label, what the summary claims beyond the findings."""
+        from app.finding_gates import check_analysis_text
+        fields = ("summary", "confidence_explanation")
+        out = await self._correct_overclaims(
+            {f: getattr(analysis, f) for f in fields}, findings, fields)
+        for f in fields:
+            setattr(analysis, f, out[f])
+        left = check_analysis_text(analysis, findings)
+        if left:
+            logger.warning(f"Analysis summary: {left} overstated sentence(s) labelled")
+
+    async def _correct_overclaims(self, narrative: dict, findings: list[dict],
+                                  fields: tuple = ("attack_narrative", "threat_assessment")) -> dict:
         """Let the model reword sentences that claim more than the evidence shows.
 
         Optional: whatever is still wrong afterwards is labelled by
-        finding_gates.gate_narrative, whether or not this call worked."""
+        finding_gates, whether or not this call worked."""
         from app.finding_gates import overclaims
-        fields = [f for f in ("attack_narrative", "threat_assessment") if narrative.get(f)]
+        fields = [f for f in fields if narrative.get(f)]
         wrong = list(dict.fromkeys(
             pair for f in fields for pair in overclaims(str(narrative[f]), findings)))[:20]
         if not wrong:
@@ -427,7 +445,7 @@ class LocalAnalyzer:
             for f in fields:
                 out[f] = str(out[f]).replace(old, new)
             fixed += 1
-        logger.info(f"Narrative: {len(wrong)} overstated sentence(s), {fixed} reworded")
+        logger.info(f"Checked {', '.join(fields)}: {len(wrong)} overstated sentence(s), {fixed} reworded")
         return out
 
     async def _generate_narrative_batch(

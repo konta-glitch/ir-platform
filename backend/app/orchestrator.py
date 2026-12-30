@@ -275,6 +275,7 @@ class Orchestrator:
                 data_type=request.data_type.value,
                 allow_cloud=request.allow_cloud,
                 cloud_threshold=request.cloud_threshold,
+                findings=detection_result["findings"],
             )
 
         # Before the engine's own IOCs are merged in: those are real by

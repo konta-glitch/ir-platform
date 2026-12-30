@@ -139,6 +139,12 @@ SCRIPT = [{"id": "F0038", "tier": "LIKELY", "category": "malicious_script", "mit
     "The attack is confirmed by [F0038].",
     "It involved confirmed data exfiltration, but no finding proves that data left.",
     "The other questions are secondary to the confirmed financial theft.",
+    # The hedge "designed" is about other scripts, not about the sending.
+    "The activity includes exfiltrating browser history, passwords, and cookies to a Telegram "
+    "bot, followed by the execution of scripts designed to remove competing tools.",
+    "The script exfiltrates browser data to a bot.",
+    "The intrusion led to data exfiltration.",
+    "Data exfiltration to Telegram occurred.",
 ])
 def test_overstated_sentences_are_found(text):
     from app.finding_gates import overclaims
@@ -158,6 +164,15 @@ def test_overstated_sentences_are_found(text):
     "The use of Telegram indicates a clear intent to steal credentials.",
     "The attacker established persistence through ScreenConnect [F0038].",
     "Script execution is likely, despite the lack of confirmed network exfiltration.",
+    "The attacker ran a script for exfiltrating browser history.",
+    "Moderate confidence regarding the success of data exfiltration or credential theft, as logs "
+    "only confirm scripts were set up to send data, not that data was successfully transmitted.",
+    "Actual data exfiltration and credential theft remain unproven, as the logs only confirm the "
+    "scripts were set up to perform these actions.",
+    "The script is designed to collect passwords and cookies, exfiltrating them to a bot.",
+    "The activity includes a data exfiltration script.",
+    "There is no evidence of the script exfiltrating browser history.",
+    "The activity likely includes exfiltrating browser history.",
 ])
 def test_careful_sentences_are_left_alone(text):
     from app.finding_gates import overclaims
@@ -193,3 +208,40 @@ async def test_reworded_sentence_must_pass_the_same_check(answer, accepted):
     old = "The script exfiltrated data to a bot [F0038]."
     out = await analyzer._correct_overclaims({"attack_narrative": old}, SCRIPT)
     assert out["attack_narrative"] == (answer if accepted else old)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer, expected", [
+    ("The script is set up to send browser data to a bot; sending is not proven.", None),
+    ("The script exfiltrated browser data.", "[Overstated:"),   # still wrong
+    (RuntimeError("model is gone"), "[Overstated:"),
+])
+async def test_summary_is_corrected_before_it_is_used_further(answer, expected):
+    """The next passes, the cloud one included, get the corrected summary."""
+    import json
+    from app.local_analyzer import LocalAnalyzer
+    from app.models import EscalationItem
+    from app.services import EscalationService
+    local, seen = LocalAnalyzer.__new__(LocalAnalyzer), []
+
+    async def analyze(**_):
+        return (AnalysisResult(summary="It ran. The activity includes exfiltrating browser data to a bot.",
+                               severity=Severity.HIGH),
+                [EscalationItem(question="q", category="general", context="", priority="low")])
+
+    async def llm(*_, **__):
+        if isinstance(answer, Exception):
+            raise answer
+        return json.dumps({"corrections": [{"number": 1, "sentence": answer}]})
+
+    async def gaps(items, summary):
+        seen.append(summary)
+        return []
+    local.analyze, local._call_llm, local.try_answer_gaps = analyze, llm, gaps
+    analysis, _ = await EscalationService(None, local, None).run_three_pass(
+        "d", "", "mixed", allow_cloud=False, cloud_threshold=0.7, findings=SCRIPT)
+    assert analysis.summary.startswith("It ran. ") and seen == [analysis.summary]
+    if expected:
+        assert expected in analysis.summary
+    else:
+        assert analysis.summary == "It ran. " + answer
