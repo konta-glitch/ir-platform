@@ -109,3 +109,9 @@ def test_every_chain_kind_can_be_drawn():
     out = generate_html(_minimal_report(), chain)
     assert out.count('class="ic-block"') == len(chain["nodes"])
     assert out.count('marker-end="url(#ic-') == len(chain["edges"])
+
+
+def test_print_shows_every_finding():
+    """Findings are drawn by script, so printing must draw them, unfiltered."""
+    out = generate_html(_minimal_report())
+    assert "addEventListener('beforeprint', () => renderFindings(true))" in out

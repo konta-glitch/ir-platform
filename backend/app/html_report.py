@@ -446,7 +446,18 @@ _TEMPLATE = """<!DOCTYPE html>
   .layer.on {{ display:block; }}
   footer {{ text-align:center; color:var(--ink-dim); font-family:var(--mono);
     font-size:12px; padding:30px; }}
-  @media print {{ .layers,.filters {{ display:none; }} .layer {{ display:block !important; }} body {{ background:#fff; color:#000; }} }}
+  /* on paper: every layer, dark text on white; severity stays in the borders */
+  @media print {{
+    :root {{ --bg:#fff; --panel:#fff; --panel2:#f5f6f8; --line:#c9ced6; --ink:#111; --ink-dim:#555; }}
+    .layers,.filters {{ display:none; }}
+    .layer {{ display:block !important; }}
+    .metric-v,.tactic-n,.chip b,.fev dd,.val,.ts,.fsev {{ color:var(--ink) !important; }}
+    .sev-tag,.finding {{ print-color-adjust:exact; -webkit-print-color-adjust:exact; }}
+    .fraw-b {{ max-height:none; }}
+    .wrap {{ padding-bottom:0; }} footer {{ padding:10px; }}
+    h2 {{ break-after:avoid; }}
+    .finding,.metrics,.grid tr,.timeline li {{ break-inside:avoid; }}
+  }}
 </style></head>
 <body>
 <header class="top"><div class="inner">
@@ -538,10 +549,11 @@ _TEMPLATE = """<!DOCTYPE html>
     activeSev = btn.dataset.sev;
     renderFindings();
   }}
-  function renderFindings() {{
+  function renderFindings(all) {{
     const q = (document.getElementById('q').value||'').toLowerCase();
     const host = document.getElementById('findings');
     const rows = FINDINGS.filter(f => {{
+      if (all) return true;
       if (activeSev!=='all' && f.severity!==activeSev) return false;
       if (!q) return true;
       return (f.id+' '+f.title+' '+f.category+' '+f.tier+' '+f.mitre+' '+f.description).toLowerCase().includes(q);
@@ -587,5 +599,8 @@ _TEMPLATE = """<!DOCTYPE html>
       </div>`;
     }}).join('');
   }}
+  // Paper gets every finding: the filter is not printed, so a filtered list would look complete.
+  window.addEventListener('beforeprint', () => renderFindings(true));
+  window.addEventListener('afterprint', () => renderFindings());
 </script>
 </body></html>"""
