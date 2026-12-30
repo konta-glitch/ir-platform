@@ -66,3 +66,46 @@ def test_severity_tints_document():
         metadata={"report_id": "x", "title": "t", "severity": "critical",
                   "status": "s", "analyzed_by": "local", "confidence": "9%"}))
     assert "#ff4d4d" in crit  # critical hue wired into --accent
+
+
+def _chain(title="Tool", **over):
+    chain = {
+        "columns": ["Evidence", "Findings", "Agent"],
+        "nodes": [{"id": "evidence", "column": "Evidence", "kind": "evidence", "title": "case.zip"},
+                  {"id": "F0001", "column": "Findings", "kind": "finding", "title": title,
+                   "severity": "high", "detail": title},
+                  {"id": "step:0", "column": "Agent", "kind": "step", "title": "a"},
+                  {"id": "step:1", "column": "Agent", "kind": "step", "title": "b"}],
+        "edges": [{"source": "evidence", "target": "F0001", "kind": "contains"},
+                  {"source": "F0001", "target": "step:0", "kind": "examined"},
+                  {"source": "step:0", "target": "step:1", "kind": "next"}],
+        "findings_total": 1, "findings_shown": 1, "agent_was_run": True}
+    return {**chain, **over}
+
+
+def test_chain_is_drawn_without_scripts():
+    out = generate_html(_minimal_report(), _chain())
+    assert "setLayer('chain',this)" in out and 'id="layer-chain"' in out
+    assert out.count('class="ic-block"') == 4
+    assert out.count('marker-end="url(#ic-') == 3
+
+
+def test_chain_escapes_text_from_the_examined_machine():
+    evil = '</script><img src=x onerror="alert(1)">'
+    out = generate_html(_minimal_report(), _chain(evil))
+    assert "<img src=x" not in out and "alert(1)" in out
+
+
+def test_no_chain_tab_without_findings():
+    for chain in (None, _chain(findings_shown=0)):
+        assert "layer-chain" not in generate_html(_minimal_report(), chain)
+
+
+def test_every_chain_kind_can_be_drawn():
+    """The real chain, with every column: evidence, review, agent, conclusion."""
+    from app.investigation_chain import build_chain
+    from test_real_case_regressions import _chain_incident
+    chain = build_chain(_chain_incident(), show_all=True)
+    out = generate_html(_minimal_report(), chain)
+    assert out.count('class="ic-block"') == len(chain["nodes"])
+    assert out.count('marker-end="url(#ic-') == len(chain["edges"])

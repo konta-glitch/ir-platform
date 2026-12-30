@@ -9,6 +9,8 @@ from app.detection_engine import DetectionEngine
 
 SYSMON = "Microsoft-Windows-Sysmon/Operational"
 SYS = "C:\\Windows\\System32\\"
+# Not C:\\a.exe: the signature-base list, where installed, reports short names in the drive root.
+APP = "C:\\Program Files\\Example\\example.exe"
 
 
 def _found(event_id, channel=SYSMON, **fields):
@@ -26,7 +28,7 @@ def _found(event_id, channel=SYSMON, **fields):
     (r"\48213", "high"), (r"\MSSE-1234-server", "high"), (r"\msagent_7f", "high"), (r"\PSEXESVC", "high"),
     (r"\svc-HOST-8116-stdin", "high"), (r"\x\pipe\spoolss", "high")])
 def test_pipes(pipe, severity):
-    assert _found(17, Image="C:\\a.exe", PipeName=pipe) == severity
+    assert _found(17, Image=APP, PipeName=pipe) == severity
 
 
 @pytest.mark.parametrize("key,value,severity", [
@@ -48,7 +50,7 @@ def test_pipes(pipe, severity):
     (r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\a.exe\MitigationOptions", "x", None),
     (r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\sethc.exe\Debugger", "cmd.exe", "high")])
 def test_registry(key, value, severity):
-    assert _found(13, Image="C:\\a.exe", TargetObject=key, Details=value) == severity
+    assert _found(13, Image=APP, TargetObject=key, Details=value) == severity
 
 
 @pytest.mark.parametrize("source,rights,trace,severity", [
