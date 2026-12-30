@@ -34,6 +34,15 @@ def test_powershell_files_with_bom_and_single_objects(tmp_path):
     assert [a["artifact"] for a in cov["not_scanned"]] == ["amcache"] and not cov["complete"]
 
 
+def test_missing_yara_rules_are_noted_only_when_there_is_content(tmp_path, monkeypatch):
+    import app.yara_scanner as ys
+    monkeypatch.setattr(ys.YaraScanner, "_compile_rules", lambda self: None)
+    for files, noted in (({"processes.json": "[]"}, False),
+                         ({"a.ps1": "x", "b.ps1": "y"}, True)):
+        cov = build_coverage(_parse(_zip(tmp_path, files, f"{noted}.zip")))
+        assert ("yara" in [a["artifact"] for a in cov["not_scanned"]]) == noted
+
+
 def test_csv_in_a_zip_is_scanned(tmp_path):
     data = _parse(_zip(tmp_path, {"x_MFTECmd.csv": "FileName,Created0x10\na.exe,2020\n"}))
     assert data["x_MFTECmd"] == [{"FileName": "a.exe", "Created0x10": "2020"}]

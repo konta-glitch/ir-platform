@@ -1001,7 +1001,7 @@ class CollectorManager:
         which the detection engine's yara route turns into findings.
         100% offline.
  
-        Filtering is delegated entirely to scanner.should_scan(), which knows
+        Filtering is delegated entirely to is_scannable(), which knows
         which paths and sizes are worth reading. That keeps the decision in one
         place instead of duplicating path logic per parser.
         """
@@ -1025,6 +1025,8 @@ class CollectorManager:
                         continue
                     if not is_scannable(decoded, info.file_size):
                         continue
+                    if not scanner.available:
+                        note_limit(data, "yara", "YARA rules not available, file content not scanned")
                     try:
                         yield decoded, (decoded, zf.read(name))
                     except Exception as e:
@@ -1035,8 +1037,6 @@ class CollectorManager:
                 return (extract_beacon_configs(file_bytes, decoded),
                         scanner.scan_bytes(file_bytes, filename=decoded))
 
-            if not scanner.available:
-                note_limit(data, "yara", "YARA rules not available, file content not scanned")
             # YARA releases the interpreter while it scans, so threads are enough.
             with ThreadPoolExecutor(WORKERS) as pool:
                 for decoded, result in _in_order(pool, scan, contents(), WORKERS * 2):
