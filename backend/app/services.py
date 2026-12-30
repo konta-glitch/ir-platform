@@ -358,7 +358,7 @@ class EscalationService:
         # Pass 1
         logger.info("Pass 1: primary local analysis")
         analysis, gaps = await self._local.analyze(
-            anonymized_data=detection_data,
+            forensic_data=detection_data,
             context=context,
             data_type=data_type,
         )

@@ -413,10 +413,10 @@ curl http://localhost:8000/api/velociraptor/clients | python3 -m json.tool
 
 The pipeline will:
 - Collect artifacts from the endpoint via Velociraptor
-- Anonymize all PII locally using LM Studio
 - Analyze the data locally using LM Studio
 - Show you the results (IOCs, MITRE techniques, timeline, recommendations)
 - If cloud is enabled and confidence is low, escalate specific questions to Claude
+  (the text being sent is anonymized locally first; local analysis uses the original data)
 
 **8.3 Test with manual data**
 

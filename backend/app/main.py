@@ -98,7 +98,7 @@ async def health_check():
 
 @app.post("/api/analyze")
 async def analyze_data(request: AnalyzeRequest):
-    """Anonymize + analyze raw forensic data (from collector upload or manual paste)."""
+    """Analyze raw forensic data (from collector upload or manual paste)."""
     try:
         incident, stats = await orchestrator.analyze(request)
         return {

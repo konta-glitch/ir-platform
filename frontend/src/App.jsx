@@ -159,7 +159,7 @@ function ManualPanel({ onResult }) {
 
   const analyze = async () => {
     if (!rawData) return;
-    setLoading(true); setStep("Anonymizing...");
+    setLoading(true); setStep("Analyzing...");
     try {
       const r = await fetch(`${API}/analyze`, {
         method: "POST",
@@ -2008,11 +2008,11 @@ function CollectorPanel({ onResult, onLost }) {
             )}
             {/* Stage dots */}
             <div style={{ display: "flex", gap: 4, marginTop: 12 }}>
-              {["upload","extract","binary_parse","detection","anonymize","llm_analysis","report"].map((s) => (
+              {["upload","extract","binary_parse","detection","llm_analysis","report"].map((s) => (
                 <div key={s} style={{
                   flex: 1, height: 3, borderRadius: 2,
                   background: progress.stage === s ? C.accent
-                    : ["upload","extract","binary_parse","detection","anonymize","llm_analysis","report"].indexOf(progress.stage) > ["upload","extract","binary_parse","detection","anonymize","llm_analysis","report"].indexOf(s) ? C.tealDim
+                    : ["upload","extract","binary_parse","detection","llm_analysis","report"].indexOf(progress.stage) > ["upload","extract","binary_parse","detection","llm_analysis","report"].indexOf(s) ? C.tealDim
                     : C.border,
                 }} />
               ))}

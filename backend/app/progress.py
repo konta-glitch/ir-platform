@@ -14,8 +14,7 @@ STAGES = [
     ("extract", "Extracting & parsing artifacts", 20),
     ("binary_parse", "Parsing binary files (EVTX, registry)", 15),
     ("detection", "Running forensic detection engine over all rows", 30),
-    ("anonymize", "Anonymizing sensitive identifiers", 10),
-    ("llm_analysis", "Local LLM analyzing findings", 15),
+    ("llm_analysis", "Local LLM analyzing findings", 25),
     ("report", "Generating report", 5),
 ]
 

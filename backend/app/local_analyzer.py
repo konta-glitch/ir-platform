@@ -35,7 +35,8 @@ from app.models import (
 logger = logging.getLogger(__name__)
 
 ANALYSIS_SYSTEM_PROMPT = """You are an expert cybersecurity incident responder and forensic analyst
-running LOCALLY on the analyst's machine. You have been given anonymized forensic data.
+running LOCALLY on the analyst's machine. You have been given raw forensic data with real names,
+hosts and addresses. Quote them exactly as they appear.
 
 Perform a thorough analysis and return ONLY a JSON object with this structure:
 {
@@ -79,7 +80,7 @@ Perform a thorough analysis and return ONLY a JSON object with this structure:
     {
       "question": "specific question you cannot answer with your training data",
       "category": "threat_intel|malware_family|cve_details|attribution|detection_rule|remediation",
-      "context": "relevant anonymized data for this question",
+      "context": "relevant data for this question",
       "priority": "high|medium|low"
     }
   ],
@@ -839,7 +840,7 @@ isolated low-confidence hits, and calibrate your confidence to the actual eviden
             out.append(ch)
         return "".join(out)
 
-    async def analyze(self, anonymized_data: str, context: str = "",
+    async def analyze(self, forensic_data: str, context: str = "",
                       data_type: str = "general") -> tuple[AnalysisResult, list[EscalationItem]]:
         """
         Run primary analysis on the local LLM.
@@ -847,16 +848,16 @@ isolated low-confidence hits, and calibrate your confidence to the actual eviden
         Returns:
             tuple of (AnalysisResult, list of EscalationItems needing cloud review)
         """
-        user_message = f"""Analyze this anonymized forensic data.
+        user_message = f"""Analyze this forensic data.
 
 Data type: {data_type}
 {f"Analyst context: {context}" if context else ""}
 
 --- BEGIN DATA ---
-{anonymized_data[:12000]}
+{forensic_data[:12000]}
 --- END DATA ---"""
 
-        logger.info(f"Local analysis: sending {len(anonymized_data)} chars to LM Studio")
+        logger.info(f"Local analysis: sending {len(forensic_data)} chars to LM Studio")
         raw = await self._call_llm(ANALYSIS_SYSTEM_PROMPT, user_message)
         logger.info(f"Local analysis: received {len(raw)} chars")
 
