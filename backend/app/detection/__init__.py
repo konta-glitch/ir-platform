@@ -122,11 +122,11 @@ register_route(
 # LLM context builder
 # ══════════════════════════════════════════════════
 
-def build_llm_context(detection_result: dict, max_findings: int = 200) -> str:
+def build_llm_context(detection_result: dict) -> str:
     """
-    Build a comprehensive but token-efficient context for the LLM
-    from detection findings. Includes ALL high/critical findings plus
-    representative samples of lower-severity ones.
+    The detection results as text for the LLM. Findings come last and the most
+    serious first, so that shortening the text (local_analyzer.fit_text) drops
+    only the least serious ones.
     """
     lines = []
     lines.append("=== AUTOMATED FORENSIC DETECTION RESULTS ===")
@@ -183,8 +183,20 @@ def build_llm_context(detection_result: dict, max_findings: int = 200) -> str:
             lines.append(f"  • {cluster['count']}× findings in '{cluster['folder']}': {ids}")
         lines.append("")
 
+    gaps = limits_text(detection_result.get("coverage", {}))
+    if gaps:
+        lines.append("=== DATA NOT FULLY EXAMINED (absence here proves nothing) ===")
+        lines.append(gaps)
+        lines.append("")
+
+    lines.append("=== COLLECTION STATISTICS ===")
+    for key, val in detection_result.get("statistics", {}).items():
+        if key.endswith("_total_rows"):
+            lines.append(f"  {key.replace('_total_rows', '')}: {val} rows analyzed")
+    lines.append("")
+
     lines.append("=== DETAILED FINDINGS (with evidence pointers) ===")
-    for finding in detection_result["findings"][:max_findings]:
+    for finding in detection_result["findings"]:
         occ = finding.get("occurrences", 1)
         occ_str = f" | seen {occ}× (deduplicated)" if occ > 1 else ""
         lines.append(
@@ -217,20 +229,6 @@ def build_llm_context(detection_result: dict, max_findings: int = 200) -> str:
                 lines.append(f"  Tool: {tool}")
             for run in (ev.get("transfers") or [])[:15]:
                 lines.append(f"  Sent: {run}")
-
-    if detection_result["total_findings"] > max_findings:
-        lines.append(f"\n... and {detection_result['total_findings'] - max_findings} more findings "
-                    f"(lower severity, omitted for brevity)")
-
-    gaps = limits_text(detection_result.get("coverage", {}))
-    if gaps:
-        lines.append("\n=== DATA NOT FULLY EXAMINED (absence here proves nothing) ===")
-        lines.append(gaps)
-
-    lines.append("\n=== COLLECTION STATISTICS ===")
-    for key, val in detection_result.get("statistics", {}).items():
-        if key.endswith("_total_rows"):
-            lines.append(f"  {key.replace('_total_rows', '')}: {val} rows analyzed")
 
     return "\n".join(lines)
 

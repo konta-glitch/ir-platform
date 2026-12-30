@@ -29,6 +29,15 @@ class ModelLoopError(RuntimeError):
     """The model got stuck repeating itself and was stopped."""
 
 
+class ContextTooLongError(RuntimeError):
+    """The input does not fit into the context the model was loaded with."""
+
+
+def _is_context_error(message) -> bool:
+    return any(word in str(message).lower()
+               for word in ("context", "token", "too long", "maximum length"))
+
+
 def is_looping(text: str) -> bool:
     """True when the end of the text is one short unit repeated over and over."""
     tail = text[-_LOOP_WINDOW:]
@@ -149,6 +158,8 @@ class LMStudioClient:
                     chunk = json.loads(data)
                 except ValueError:
                     continue
+                if chunk.get("error") and _is_context_error(chunk["error"]):
+                    raise ContextTooLongError(f"LM Studio: {chunk['error']}")
                 if chunk.get("error"):
                     raise RuntimeError(f"LM Studio stopped with an error: {chunk['error']}")
                 for choice in (chunk.get("choices") or [])[:1]:
@@ -292,10 +303,7 @@ class LMStudioClient:
                         schema = None
                         continue
 
-                    context_related = any(
-                        kw in err_msg.lower()
-                        for kw in ("context", "token", "too long", "maximum length")
-                    )
+                    context_related = _is_context_error(err_msg)
                     template_rejects_system = (
                         "only user and assistant roles" in err_msg.lower()
                         or ("jinja" in err_msg.lower() and "role" in err_msg.lower())
@@ -333,6 +341,9 @@ class LMStudioClient:
                             f"{err_msg}. Retrying with shorter input..."
                         )
                         continue
+
+                    if context_related and not allow_truncation:
+                        raise ContextTooLongError(f"LM Studio: {err_msg}")
 
                     # Not a context-length or known-template issue (or we're
                     # out of retries) — surface the real reason immediately.

@@ -28,6 +28,12 @@ class Settings(BaseSettings):
     # leaves headroom for reasoning + answer.
     llm_max_tokens: int = 16000
 
+    # Most characters of detection results shown to the model in the main
+    # analysis: about 33,000 tokens, which with llm_max_tokens fits a model
+    # loaded with a 64k context. If it does not fit, the analysis tries again
+    # with half, so a smaller model still works; set it lower to skip those tries.
+    llm_context_chars: int = 100000
+
     # How many narrative batches run at once. On a LOCAL single-GPU LLM (e.g.
     # DeepSeek-R1 in LM Studio on an M-series Mac) concurrent calls share the
     # same GPU and slow each other down, so high concurrency is counter-

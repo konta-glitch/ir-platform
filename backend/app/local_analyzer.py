@@ -22,7 +22,7 @@ from app.attack_names import TECHNIQUE_NAMES
 from app.config import get_settings
 from app.detection_engine import _cluster_findings_by_folder
 from app.detection.clustering import group_findings_for_narrative
-from app.lm_client import get_lm_client
+from app.lm_client import ContextTooLongError, get_lm_client
 from app.models import (
     AnalysisResult,
     IOC,
@@ -33,6 +33,28 @@ from app.models import (
 )
 
 logger = logging.getLogger(__name__)
+
+_FINDING_START = re.compile(r"^\[[A-Z]{1,2}\d+\] ", re.M)
+
+
+def fit_text(text: str, limit: int) -> tuple[str, str]:
+    """(text of at most about `limit` characters, what was left out or "").
+
+    Cuts between findings, or between lines for other text, never inside one."""
+    if len(text) <= limit:
+        return text, ""
+    starts = [m.start() for m in _FINDING_START.finditer(text)]
+    cut = max((s for s in starts if 0 < s <= limit), default=0) or text.rfind("\n", 0, limit)
+    if cut <= 0:
+        cut = limit
+    dropped = sum(s >= cut for s in starts)
+    left_out = (f"{dropped} of {len(starts)} findings, the least serious ones" if dropped
+                else f"the last {len(text) - cut:,} of {len(text):,} characters")
+    return text[:cut].rstrip(), left_out
+
+
+# Below this there is too little left to analyse.
+MIN_CONTEXT_CHARS = 6000
 
 ANALYSIS_SYSTEM_PROMPT = """You are an expert cybersecurity incident responder and forensic analyst
 running LOCALLY on the analyst's machine. You have been given raw forensic data with real names,
@@ -199,7 +221,8 @@ class LocalAnalyzer:
                         temperature: float = 0.1,
                         max_tokens: int = 0,
                         timeout: float = 0.0,
-                        schema: dict | None = None) -> str:
+                        schema: dict | None = None,
+                        allow_truncation: bool = True) -> str:
         """Call the local LLM via LM Studio (auto-detects API format)."""
         from app.config import get_settings
         settings = get_settings()
@@ -219,6 +242,7 @@ class LocalAnalyzer:
             max_tokens=max_tokens,
             timeout=timeout,
             schema=schema,
+            allow_truncation=allow_truncation,
         )
 
     async def chat_messages(self, messages: list[dict],
@@ -848,20 +872,43 @@ isolated low-confidence hits, and calibrate your confidence to the actual eviden
         Returns:
             tuple of (AnalysisResult, list of EscalationItems needing cloud review)
         """
-        user_message = f"""Analyze this forensic data.
+        limit, retried_empty = get_settings().llm_context_chars, False
+        while True:
+            shown, left_out = fit_text(forensic_data, limit)
+            smaller = min(limit, len(forensic_data)) // 2
+            note = (f"\n\nNOT SHOWN, because it did not fit: {left_out}. "
+                    "Do not conclude that something is absent." if left_out else "")
+            user_message = f"""Analyze this forensic data.
 
 Data type: {data_type}
 {f"Analyst context: {context}" if context else ""}
 
 --- BEGIN DATA ---
-{forensic_data[:12000]}
---- END DATA ---"""
+{shown}
+--- END DATA ---{note}"""
 
-        logger.info(f"Local analysis: sending {len(forensic_data)} chars to LM Studio")
-        raw = await self._call_llm(ANALYSIS_SYSTEM_PROMPT, user_message)
-        logger.info(f"Local analysis: received {len(raw)} chars")
+            logger.info(f"Local analysis: sending {len(shown)} of {len(forensic_data)} chars to LM Studio")
+            try:
+                # Shortened here, between findings, and not blindly by the client.
+                raw = await self._call_llm(ANALYSIS_SYSTEM_PROMPT, user_message,
+                                           allow_truncation=False)
+            except ContextTooLongError as exc:
+                if smaller < MIN_CONTEXT_CHARS:
+                    raise
+                logger.warning(f"Local analysis: the data does not fit ({exc}). "
+                               f"Trying with {smaller} characters.")
+                limit = smaller
+                continue
+            logger.info(f"Local analysis: received {len(raw)} chars")
+            data = self._parse_json(raw)
+            # The data can fit and still leave no room for the answer.
+            if data or retried_empty or smaller < MIN_CONTEXT_CHARS:
+                break
+            logger.warning(f"Local analysis: no usable answer. Trying once with {smaller} characters.")
+            retried_empty, limit = True, smaller
+        if left_out:
+            logger.warning(f"Local analysis: the model was not shown {left_out}")
 
-        data = self._parse_json(raw)
         if not data:
             return AnalysisResult(
                 summary="Local analysis failed to produce structured output",
@@ -899,6 +946,11 @@ Data type: {data_type}
         except ValueError:
             severity = Severity.MEDIUM
 
+        explanation = str(data.get("confidence_explanation") or "")
+        if left_out:
+            explanation = (f"The language model was not shown {left_out}: the text did not fit. "
+                           + explanation).strip()
+
         analysis = AnalysisResult(
             summary=data.get("summary", ""),
             severity=severity,
@@ -907,7 +959,7 @@ Data type: {data_type}
             recommendations=data.get("recommendations", []),
             timeline=timeline,
             overall_confidence=data.get("overall_confidence", 0.5),
-            confidence_explanation=data.get("confidence_explanation", ""),
+            confidence_explanation=explanation,
             raw_response=raw,
         )
 
