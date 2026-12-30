@@ -16,9 +16,7 @@ Extracts:
   - Scheduled tasks, browser history, network config
 """
 
-import json
 import logging
-import os
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Any

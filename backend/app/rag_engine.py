@@ -42,7 +42,6 @@ Usage (from FastAPI route)
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 from typing import Any
@@ -312,8 +311,3 @@ def get_engine(incident_id: str) -> RAGEngine:
     if incident_id not in _REGISTRY:
         _REGISTRY[incident_id] = RAGEngine(incident_id)
     return _REGISTRY[incident_id]
-
-
-def drop_engine(incident_id: str) -> None:
-    """Remove an engine from the registry (call when incident is deleted)."""
-    _REGISTRY.pop(incident_id, None)

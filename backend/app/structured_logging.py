@@ -210,10 +210,6 @@ def get_audit_logger() -> AuditLogger:
 _audit = AuditLogger()
 
 
-def get_audit() -> AuditLogger:
-    return _audit
-
-
 def configure_logging(level: str = "INFO"):
     """Configure root logging with a consistent format."""
     log_level = getattr(logging, level.upper(), logging.INFO)
@@ -232,15 +228,3 @@ def configure_logging(level: str = "INFO"):
 def setup_logging(log_level: str = "INFO"):
     """Alias for configure_logging (compat)."""
     configure_logging(log_level)
-
-
-@contextmanager
-def trace_run(logger: logging.Logger, run_id: str | None = None):
-    """Context manager yielding a PipelineTracer for one analysis run."""
-    rid = run_id or str(uuid.uuid4())[:8]
-    tracer = PipelineTracer(rid, logger)
-    try:
-        yield tracer
-    finally:
-        logger.debug(f"[{rid}] trace complete: {len(tracer.steps)} steps, "
-                     f"{tracer.summary()['total_duration_s']}s total")

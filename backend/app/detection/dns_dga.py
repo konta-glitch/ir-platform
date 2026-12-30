@@ -10,7 +10,6 @@ Generation Algorithms (DGA) and DNS tunneling, neither of which involves a
 
 from __future__ import annotations
 import math
-import re
 import logging
 from collections import Counter
 

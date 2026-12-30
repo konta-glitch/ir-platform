@@ -59,6 +59,7 @@ from app.detection.hash_reputation import detect_hash_reputation
 from app.detection.generic import detect_generic  # noqa: F401 — used as fallback in base.py
 from app.detection.textlogs import detect_textlogs
 from app.detection.implant_config import detect_implant_config
+from app.detection.file_name_iocs import detect_file_name_iocs
 from app.detection.devices import detect_devices
 from app.detection.timestomp import detect_mft
 
@@ -105,9 +106,10 @@ register_additional_pass(["evtx", "eventlog", "sysmon"], detect_event_rules)
 # those primary detectors emit. No-op when no local IOC feed is present.
 register_additional_pass(
     ["pslist", "process", "pstree", "matches", "searchglobs", "metadata",
-     "upload", "yara_matches", "yara", "amcache", "prefetch"],
+     "upload", "yara_matches", "yara", "amcache", "prefetch", "sysmon"],
     detect_hash_reputation,
 )
+register_additional_pass([""], detect_file_name_iocs)       # paths are everywhere
 # Text-based log formats: syslog, Apache/Nginx, Zeek, Suricata EVE, CSV/SIEM
 register_route(
     ["syslog", "authlog", "auth_log", "apache", "nginx", "iis",

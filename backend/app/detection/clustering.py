@@ -86,7 +86,6 @@ def _cluster_findings_by_folder(findings: list[dict]) -> list[dict]:
     Returns a list of {"folder": str, "finding_ids": [...], "count": int}
     for any folder/token shared by 2+ findings, sorted by count descending.
     """
-    from collections import defaultdict
 
     folder_groups: dict = defaultdict(list)
     token_groups: dict = defaultdict(list)

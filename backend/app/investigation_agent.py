@@ -23,7 +23,7 @@ import asyncio
 import json
 import logging
 import re
-from typing import Any, Callable
+from typing import Callable
 
 from app.finding_gates import (
     check_verdict, finalize_verdict, mark_unknown_ids, unknown_ids,

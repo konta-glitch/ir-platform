@@ -266,7 +266,6 @@ VELOCIRAPTOR_CONFIG_PATH=/app/data/velociraptor_api_config.yaml
 # Leave these as-is
 LOG_LEVEL=INFO
 DATA_DIR=/app/data
-EXPORT_DIR=/app/exports
 ```
 
 **IMPORTANT NOTES:**

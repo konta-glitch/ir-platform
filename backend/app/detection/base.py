@@ -22,9 +22,9 @@ ROUTES below and detection/__init__.py for how a new module wires in.
 from __future__ import annotations
 import re
 import logging
-from collections import defaultdict, Counter
+from collections import defaultdict
 from datetime import datetime
-from typing import Any, Callable
+from typing import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 # It's stamped into every analysis so a report makes clear which engine
 # produced it — and stale incidents (analyzed by an older build, then
 # re-viewed) are obvious instead of looking like a current result.
-ENGINE_VERSION = "2026.12.29.5-evidence-gates"
+ENGINE_VERSION = "2026.12.30.1-evidence-gates"
 
 
 # ══════════════════════════════════════════════════

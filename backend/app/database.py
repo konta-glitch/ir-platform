@@ -22,7 +22,7 @@ import sqlite3
 import threading
 from pathlib import Path
 from datetime import datetime
-from typing import Any, Optional
+from typing import Optional
 
 import os
 

@@ -17,7 +17,6 @@ The confidence scores drive the escalation decision:
 import json
 import re
 import logging
-from typing import Any
 
 from app.attack_names import TECHNIQUE_NAMES
 from app.config import get_settings

@@ -18,10 +18,6 @@ from __future__ import annotations
 # score so one loud signal can't trip it alone — it requires corroboration.
 RISK_SCORE_THRESHOLD = 130
 
-# Minimum number of distinct finding categories an entity must span before its
-# cumulative risk is treated as corroborated.
-RISK_MIN_CATEGORIES = 2
-
 # ── Sigma finding scores (app/sigma_engine.py) ──────────────────────────────
 # Sigma matches are leads, not verdicts; severity is capped at HIGH elsewhere.
 SIGMA_SCORE_BY_LEVEL = {
@@ -41,6 +37,3 @@ SIGMA_SEVERITY_CAP = {
 }
 
 # ── Sampling safety valves ──────────────────────────────────────────────────
-# Max sample findings kept per Sigma rule (avoids one noisy rule flooding the
-# report). 0 would mean unlimited; this is a UX cap, not a correctness one.
-MAX_MATCHES_PER_SIGMA_RULE = 20

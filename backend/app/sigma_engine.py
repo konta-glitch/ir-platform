@@ -36,7 +36,6 @@ import re
 import logging
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
 
 try:
     import yaml
@@ -185,7 +184,15 @@ def _selection_test(selection):
         return lambda e: any(t(e) for t in tests)
     if isinstance(selection, dict):         # all fields
         tests = [_field_test(spec, expected) for spec, expected in selection.items()]
-        return lambda e: all(t(e) for t in tests)
+        if len(tests) == 1:
+            return tests[0]
+
+        def every(event):                   # a plain loop: this runs millions of times
+            for test in tests:
+                if not test(event):
+                    return False
+            return True
+        return every
     if isinstance(selection, str):          # a keyword, anywhere in the event
         test = _value_test(selection, ("contains",))
         return lambda e: test(*e.text())
@@ -214,6 +221,7 @@ def _field_test(spec: str, expected):
     tests = [_value_test(str(v), modifiers) for v in values if v is not None]
     absent = any(v is None for v in values)     # "Field: null" = absent or empty
     combine = all if "all" in modifiers else any
+    only = tests[0] if len(tests) == 1 else None
 
     def test(event):
         found = event.field(name)
@@ -222,7 +230,9 @@ def _field_test(spec: str, expected):
                 return True
             if found is None:
                 return False
-        return combine([t(*found) for t in tests]) if tests else False
+        if only:
+            return only(*found)
+        return combine(t(*found) for t in tests) if tests else False
     return test
 
 
@@ -284,6 +294,8 @@ def _value_test(expected: str, modifiers):
     def equals(text, norm):
         if norm == want:
             return True
+        if text.isdecimal() and plain.isdecimal() and text[0] != "0" != plain[0]:
+            return False                    # two whole numbers written differently
         try:
             return float(text) == number
         except ValueError:
@@ -486,7 +498,7 @@ class SigmaRule:
                 known[i] = tests[i](event)
             return known[i]
 
-        return bool(eval(code, {"__builtins__": {}, "S": S}))
+        return bool(code(S))
 
     def _compile(self) -> tuple:
         """(condition as code, one test per selection). Done once per rule:
@@ -516,7 +528,8 @@ class SigmaRule:
         try:
             if not expr.strip() or rest:
                 raise ValueError(rest or "empty")
-            return compile(expr.strip(), "<sigma condition>", "eval"), tests
+            # Only S(n), and/or/not and parentheses are left (checked above).
+            return eval(f"lambda S: ({expr.strip()})", {"__builtins__": {}}), tests
         except (ValueError, SyntaxError) as exc:
             logger.debug(f"Sigma condition not understood, rule is off: {self.title}: "
                          f"{self.condition!r} ({exc})")

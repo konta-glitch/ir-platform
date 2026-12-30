@@ -93,6 +93,13 @@ def is_scannable(filename: str, size: int) -> bool:
     return Path(filename).suffix.lower() in SCANNABLE_EXTENSIONS
 
 
+def _score(meta: dict) -> int:
+    try:
+        return int(meta.get("score") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 class YaraScanner:
     """Compiles YARA rules once and scans file content against them."""
 
@@ -169,10 +176,6 @@ class YaraScanner:
     def available(self) -> bool:
         return self.rules is not None
 
-    def should_scan(self, filename: str, size: int) -> bool:
-        """Decide whether a file is worth scanning with YARA."""
-        return self.available and is_scannable(filename, size)
-
     def scan_bytes(self, data: bytes, filename: str = "") -> list[dict]:
         """
         Scan raw bytes against the compiled ruleset. Returns a list of
@@ -225,7 +228,11 @@ class YaraScanner:
 
             results.append({
                 "rule": m.rule,
-                "severity": meta.get("severity", "medium"),
+                # Most public rules carry a score (0-100) instead of a severity.
+                "severity": meta.get("severity") or ("high" if _score(meta) >= 80 else "medium"),
+                # Their licence asks to name the author where a match is shown.
+                "author": str(meta.get("author", ""))[:120],
+                "reference": str(meta.get("reference", ""))[:200],
                 "mitre": meta.get("mitre", ""),
                 "description": meta.get("description", m.rule),
                 "filename": filename,

@@ -127,7 +127,15 @@ def _parse_timestamp(value: Any) -> datetime | None:
     """Best-effort timestamp parsing."""
     if not value:
         return None
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None)
     s = str(value).strip()
+    # ISO first: it is what nearly every row has, and trying the patterns below
+    # one by one took half of the whole detection time.
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        pass
     # Strip timezone colon for %z compatibility (2026-01-01T10:00:00+00:00)
     s_clean = re.sub(r"([+-]\d{2}):(\d{2})$", r"\1\2", s)
     for pattern in TS_PATTERNS:
@@ -140,12 +148,7 @@ def _parse_timestamp(value: Any) -> datetime | None:
                 return dt
             except (ValueError, TypeError):
                 continue
-    # Try ISO format fallback
-    try:
-        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
-        return dt.replace(tzinfo=None)
-    except (ValueError, TypeError):
-        return None
+    return None
 
 
 def _get(d: dict, keys: list[str], default: str = "") -> str:
@@ -483,15 +486,6 @@ class CorrelationEngine:
              ["powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe", "mshta.exe"]),
         ]
 
-        # Command-line context that makes a borderline chain genuinely suspicious
-        SUSPICIOUS_CMDLINE_CONTEXT = re.compile(
-            r"-enc\b|-e\s+[A-Za-z0-9+/]{20,}|frombase64|downloadstring|"
-            r"downloadfile|invoke-expression|\biex\b|-w\s+hidden|-nop\b|"
-            r"\\temp\\|\\appdata\\|\\programdata\\|hidden|bypass|"
-            r"certutil.*-(?:decode|urlcache)|bitsadmin.*/transfer",
-            re.IGNORECASE,
-        )
-
         # Process names that are inherently suspicious wherever they appear
         INHERENTLY_SUSPICIOUS = {
             "mimikatz.exe", "psexec.exe", "psexesvc.exe", "procdump.exe",
@@ -605,7 +599,6 @@ class CorrelationEngine:
         proc_names = Counter()
         proc_paths = Counter()
         proc_hashes = Counter()
-        cmdline_patterns = Counter()
         remote_endpoints = Counter()  # NEW: IPs/domains, same stack-counting logic
 
         # Track which row each rare item came from

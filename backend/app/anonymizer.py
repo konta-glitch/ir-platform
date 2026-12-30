@@ -32,7 +32,6 @@ import asyncio
 import re
 import json
 import logging
-from typing import Any
 
 from app.config import get_settings
 from app.lm_client import get_lm_client
@@ -433,9 +432,3 @@ Data:
         pattern = "|".join(re.escape(k) for k in sorted(originals, key=len, reverse=True))
         return re.sub(rf"(?<![A-Za-z0-9])(?:{pattern})(?!\d)",
                       lambda m: originals[m.group().lower()], text, flags=re.IGNORECASE)
-
-    def get_summary(self) -> dict[str, int]:
-        summary: dict[str, int] = {}
-        for m in self._last:
-            summary[m.category] = summary.get(m.category, 0) + 1
-        return summary

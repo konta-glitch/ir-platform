@@ -3,7 +3,6 @@ Progress tracker — tracks the state of long-running analysis jobs
 so the frontend can show a live progress bar with descriptions.
 """
 
-import asyncio
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -94,11 +93,6 @@ class ProgressTracker:
             job.error = error
             job.stage = "error"
             job.stage_label = "Analysis failed"
-
-    def cleanup(self, job_id: str):
-        """Remove a finished job after the client has retrieved the result."""
-        self._jobs.pop(job_id, None)
-
 
 # Global singleton
 _tracker = ProgressTracker()

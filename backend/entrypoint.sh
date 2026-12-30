@@ -167,6 +167,22 @@ update_yara_forge() {
     rm -rf "$tmp"
 }
 
+# Names and hashes of files known from earlier attacks (Detection Rule License
+# 1.1, Florian Roth and others). Written only when the download is complete.
+update_file_iocs() {
+    mkdir -p "$YARA_DIR/iocs"
+    local f
+    for f in filename-iocs.txt hash-iocs.txt; do
+        if timeout 60 curl -fsSL "https://raw.githubusercontent.com/Neo23x0/signature-base/master/iocs/$f" \
+            -o "$YARA_DIR/iocs/$f.new" 2>/dev/null && [ -s "$YARA_DIR/iocs/$f.new" ]; then
+            mv "$YARA_DIR/iocs/$f.new" "$YARA_DIR/iocs/$f"
+        else
+            rm -f "$YARA_DIR/iocs/$f.new"
+            echo "=== Could not download $f (offline?). Using the existing list, if any. ==="
+        fi
+    done
+}
+
 # ============================================================================
 #  Kick off both updates in the background - never block startup
 # ============================================================================
@@ -182,10 +198,13 @@ fi
 if yara_should_update; then
     echo "=== YARA-Forge rules will update in background ==="
     update_yara_forge &
+    [ -f "$YARA_DIR/iocs/filename-iocs.txt" ] && update_file_iocs &
 else
     existing=$(find "$YARA_DIR" -name '*.yar' 2>/dev/null | wc -l | tr -d ' ')
     echo "=== YARA-Forge rules fresh ($existing file(s), skipping update) ==="
 fi
+
+[ -f "$YARA_DIR/iocs/filename-iocs.txt" ] || update_file_iocs &
 
 echo "=== Starting IR Platform API ==="
 # Clear any stale Python bytecode cache. With the app code mounted as a

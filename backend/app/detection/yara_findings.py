@@ -193,6 +193,9 @@ def detect_yara_matches(engine, key: str, rows: list[dict]) -> None:
             "name": filename.split("/")[-1].split("\\")[-1],
             "matched_strings": matched_strings,
         }
+        for field in ("author", "reference"):
+            if match.get(field):
+                evidence[f"rule_{field}"] = match[field]
         if doubt:
             evidence["possible_false_match"] = doubt
 

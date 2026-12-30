@@ -23,11 +23,15 @@ import csv
 import json
 import logging
 import asyncio
+import multiprocessing
+import os
 import re
+import sys
 import zipfile
 import tarfile
-import tempfile
 import io
+from collections import deque
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote
 
@@ -57,16 +61,6 @@ SINGLE_ROW_ARTIFACTS = {
 
 VELO_PASSWORDS = [b"infected", b"password", b"velociraptor", b""]
 
-# IR-relevant Event IDs to extract
-IR_EVENT_IDS = {
-    4624, 4625, 4634, 4648, 4672, 4688, 4697, 4698, 4720, 4728, 4732, 4756,
-    7045, 7040, 1102,  # Security
-    4103, 4104,  # PowerShell
-    1, 3, 5, 7, 8, 11, 12, 13, 15, 22, 23, 25,  # Sysmon
-    106, 140, 141, 200, 201,  # Task Scheduler
-}
-
-
 def _unique_key(data: dict, key: str, decoded_path: str) -> str:
     """A free key for an artifact. Two files with the same name (NTUSER.DAT of
     each user, Security.evtx from two folders) used to overwrite each other, so
@@ -82,6 +76,70 @@ def _unique_key(data: dict, key: str, decoded_path: str) -> str:
     while f"{key}_{n}" in data:
         n += 1
     return f"{key}_{n}"
+
+
+# Reading event logs is pure Python, so only separate processes can share the
+# work. Starting them takes a second or two: not worth it for a few small logs.
+PARALLEL_EVTX_BYTES = 40_000_000
+WORKERS = max(1, min(4, (os.cpu_count() or 2) - 1))
+
+
+def _shared_loads():
+    """json.loads for many similar rows. Field names and short texts that repeat
+    are kept once: a list of 850,000 files takes 40% less memory."""
+    known: dict[str, str] = {}
+
+    def row(pairs):
+        out = {}
+        for k, v in pairs:
+            if type(v) is str and len(v) < 40:
+                v = known.get(v) or (known.setdefault(v, v) if len(known) < 200_000 else v)
+            out[sys.intern(k)] = v
+        return out
+    return json.JSONDecoder(object_pairs_hook=row).decode
+
+
+_PLAIN = {str, int, float, bool, bytes, type(None)}
+
+
+def _plain(value):
+    """The parser's own number types (uint8 …) cannot be sent between processes."""
+    kind = type(value)
+    if kind in _PLAIN:
+        return value
+    if kind is dict:
+        # Field names too; one copy of each for all events.
+        return {sys.intern(k if type(k) is str else str(k)): v if type(v) in _PLAIN else _plain(v)
+                for k, v in value.items()}
+    if kind is list:
+        return [_plain(v) for v in value]
+    for base in (int, float, str, bytes):
+        if isinstance(value, base):
+            return base(value)
+    return value
+
+
+def _parse_evtx_job(data: bytes | None) -> tuple[list[dict], list[str]]:
+    if data is None:
+        raise ValueError("no content")
+    issues: list[str] = []
+    return _plain(_parse_evtx_bytes(data, issues=issues)), issues
+
+
+def _in_order(pool, work, items, ahead: int):
+    """(item, future) in the order of items. Only a few are read ahead, so the
+    whole collection is never in memory at once. `items` yields (item, data)."""
+    waiting: deque = deque()
+    for item, data in items:
+        try:
+            future = pool.submit(work, data)
+        except Exception as e:                  # the pool died: the caller falls back
+            future = Future()
+            future.set_exception(e)
+        waiting.append((item, future))
+        if len(waiting) >= ahead:
+            yield waiting.popleft()
+    yield from waiting
 
 
 def _evtx_artifacts(data: dict, decoded_path: str, records: list[dict]) -> dict[str, list]:
@@ -779,11 +837,12 @@ class CollectorManager:
                 # Parse JSONL (one JSON object per line — Velociraptor default)
                 rows = []
                 unreadable = 0
-                for line in content.strip().split('\n'):
+                loads = _shared_loads()
+                for line in io.StringIO(content):
                     line = line.strip()
                     if line:
                         try:
-                            row = json.loads(line.lstrip("\ufeff"))
+                            row = loads(line.lstrip("\ufeff"))
                             if isinstance(row, dict):
                                 # Track the source file path inside the ZIP
                                 row.setdefault("_source_file", decoded)
@@ -836,114 +895,7 @@ class CollectorManager:
         # Content-scan any file bytes the collection carries.
         self._scan_zip_with_yara(zf, names, data)
 
-        # upload_files was already correctly identified above (decoded paths).
-        # Of those, only EVTX and registry hives are parseable — filter first
-        # so we don't iterate hundreds of thousands of irrelevant collected files.
-        binary_candidates = []
-        for uf in upload_files:
-            decoded = unquote(uf).replace("\\", "/")
-            lower = decoded.lower()
-            basename = PurePosixPath(decoded).name.upper()
-            if lower.endswith(".evtx") or basename in (
-                "SAM", "SYSTEM", "SOFTWARE", "SECURITY",
-                "DEFAULT", "NTUSER.DAT", "USRCLASS.DAT"):
-                binary_candidates.append((uf, decoded, lower, basename))
-
-        # Prioritize IR-critical artifacts so they're never cut off by the cap.
-        def _priority(c):
-            _, decoded, lower, basename = c
-            if basename in ("SAM", "SYSTEM", "SOFTWARE", "SECURITY"):
-                return 0  # registry hives first
-            if any(k in lower for k in ["security.evtx", "system.evtx",
-                    "powershell", "sysmon", "terminalservices", "taskscheduler",
-                    "windows defender", "wmi-activity", "/application.evtx"]):
-                return 1  # key IR event logs
-            return 2  # everything else
-        binary_candidates.sort(key=_priority)
-
-        logger.info(f"Found {len(upload_files)} uploaded files, "
-                    f"{len(binary_candidates)} parseable (EVTX/registry)")
-
-        if binary_candidates:
-            metadata["uploaded_files"] = []
-            evtx_data = {}
-            registry_data = {}
-
-            # Parse EVERY EVTX/registry candidate — no cap. IR cannot skip
-            # forensic artifacts. (Sorted so IR-critical ones parse first.)
-            for uf, decoded, lower, basename in binary_candidates:
-                try:
-                    info = zf.getinfo(uf)
-                except KeyError:
-                    continue
-                metadata["uploaded_files"].append({
-                    "path": decoded, "size": info.file_size,
-                })
-
-                # Parse EVERY EVTX file. IR completeness: a small log can still
-                # hold critical events (we've seen 3-8 real events in 69KB logs).
-                # The parser returns empty for true template files — cheap — but
-                # we never skip a file that might contain evidence.
-                if lower.endswith(".evtx") and info.file_size > 0:
-                    try:
-                        issues: list[str] = []
-                        found = _evtx_artifacts({**data, **evtx_data}, decoded,
-                                                _parse_evtx_bytes(zf.read(uf), issues=issues))
-                        for issue in issues:
-                            note_limit(data, next(iter(found), decoded), issue)
-                        for key, rows in found.items():
-                            logger.info(f"  EVTX {decoded} ({info.file_size} bytes) → {key}: {len(rows)} events")
-                        evtx_data.update(found)
-                    except Exception as e:
-                        logger.warning(f"  EVTX parse failed for {uf}: {e}")
-                        note_limit(data, decoded, f"could not be read: {e}")
-
-                # Parse registry hives (SAM, SYSTEM, SOFTWARE, SECURITY)
-                elif info.file_size > 0 and info.file_size < 500_000_000:
-                    # Match registry hive files by name at end of path
-                    basename = PurePosixPath(decoded).name.upper()
-                    if basename in ("SAM", "SYSTEM", "SOFTWARE", "SECURITY",
-                                     "DEFAULT", "NTUSER.DAT", "USRCLASS.DAT"):
-                        hive_name = basename.replace(".", "_")
-                        try:
-                            raw = zf.read(uf)
-                            hive_name = PurePosixPath(decoded).stem.upper()
-                            logger.info(f"  Parsing registry: {hive_name} ({info.file_size} bytes)")
-                            issues = []
-                            entries = _parse_registry_bytes(raw, hive_name, issues=issues)
-                            if entries:
-                                key = _unique_key({**data, **registry_data},
-                                                  f"registry_{hive_name}", decoded)
-                                for issue in issues:
-                                    note_limit(data, key, issue)
-                                registry_data[key] = entries
-                                logger.info(f"    → {len(entries)} entries")
-                        except Exception as e:
-                            logger.warning(f"  Registry parse failed for {uf}: {e}")
-                            note_limit(data, decoded, f"could not be read: {e}")
-
-            # Merge parsed binary data into results
-            data.update(evtx_data)
-            data.update(registry_data)
-
-            if evtx_data or registry_data:
-                metadata["binary_files_parsed"] = {
-                    "evtx_files": len(evtx_data),
-                    "evtx_total_events": sum(len(v) for v in evtx_data.values()),
-                    "registry_hives": len(registry_data),
-                    "registry_total_entries": sum(len(v) for v in registry_data.values()),
-                }
-                logger.info(
-                    f"Binary parsing: {len(evtx_data)} EVTX files "
-                    f"({sum(len(v) for v in evtx_data.values())} events), "
-                    f"{len(registry_data)} registry hives "
-                    f"({sum(len(v) for v in registry_data.values())} entries)"
-                )
-            else:
-                logger.warning(
-                    "No binary files were parsed. Check that uploads contain "
-                    ".evtx or registry hive files (SAM/SYSTEM/SOFTWARE/SECURITY)"
-                )
+        metadata.update(self._parse_binary_artifacts(zf, upload_files, data))
 
         data["_metadata"] = metadata
 
@@ -1061,31 +1013,40 @@ class CollectorManager:
             yara_matches = []
             beacon_configs = []
             files_scanned = 0
- 
-            for name in names:
-                if name.endswith("/"):
-                    continue
-                decoded = unquote(name).replace("\\", "/")
-                try:
-                    info = zf.getinfo(name)
-                except KeyError:
-                    continue
-                if not is_scannable(decoded, info.file_size):
-                    continue
-                try:
-                    file_bytes = zf.read(name)
-                except Exception as e:
-                    note_limit(data, decoded, f"content could not be read: {e}")
-                    continue
- 
-                if not scanner.available:
-                    note_limit(data, "yara", "YARA rules not available, file content not scanned")
-                files_scanned += 1
-                beacon_configs.extend(extract_beacon_configs(file_bytes, decoded))
-                for hit in scanner.scan_bytes(file_bytes, filename=decoded):
-                    hit["_source_file"] = decoded
-                    yara_matches.append(hit)
- 
+
+            def contents():
+                for name in names:
+                    if name.endswith("/"):
+                        continue
+                    decoded = unquote(name).replace("\\", "/")
+                    try:
+                        info = zf.getinfo(name)
+                    except KeyError:
+                        continue
+                    if not is_scannable(decoded, info.file_size):
+                        continue
+                    try:
+                        yield decoded, (decoded, zf.read(name))
+                    except Exception as e:
+                        note_limit(data, decoded, f"content could not be read: {e}")
+
+            def scan(job):
+                decoded, file_bytes = job
+                return (extract_beacon_configs(file_bytes, decoded),
+                        scanner.scan_bytes(file_bytes, filename=decoded))
+
+            if not scanner.available:
+                note_limit(data, "yara", "YARA rules not available, file content not scanned")
+            # YARA releases the interpreter while it scans, so threads are enough.
+            with ThreadPoolExecutor(WORKERS) as pool:
+                for decoded, result in _in_order(pool, scan, contents(), WORKERS * 2):
+                    files_scanned += 1
+                    configs, hits = result.result()
+                    beacon_configs.extend(configs)
+                    for hit in hits:
+                        hit["_source_file"] = decoded
+                        yara_matches.append(hit)
+
             if beacon_configs:
                 data[ARTIFACT] = beacon_configs
                 logger.warning(f"Cobalt Strike: {len(beacon_configs)} beacon configuration(s) decoded")
@@ -1108,81 +1069,102 @@ class CollectorManager:
             logger.warning(f"YARA scanning failed: {e}")
             note_limit(data, "yara", f"content scan failed: {e}")
 
-    def _parse_binary_artifacts(self, zf: zipfile.ZipFile,
-                                 names: list[str], data: dict) -> None:
-        """
-        Find and parse EVTX event logs and registry hives anywhere in the ZIP,
-        merging flat `evtx_<name>` / `registry_<name>` keys into `data`.
-
-        Shared by the standard and Velociraptor parsers so both fully parse
-        binary forensic artifacts regardless of folder layout.
-        """
-        # Collect EVTX + registry-hive candidates by extension/name, anywhere.
-        candidates = []
-        for name in names:
-            if name.endswith("/"):
-                continue
-            decoded = unquote(name).replace("\\", "/")
-            lower = decoded.lower()
-            basename = PurePosixPath(decoded).name.upper()
-            if lower.endswith(".evtx") or basename in (
-                "SAM", "SYSTEM", "SOFTWARE", "SECURITY",
-                "DEFAULT", "NTUSER.DAT", "USRCLASS.DAT"):
-                candidates.append((name, decoded, lower, basename))
-
-        if not candidates:
+    @staticmethod
+    def _read_evtx_in_parallel(zf: zipfile.ZipFile, names: list[str]):
+        """(events, issues) of every non-empty log, in order; (None, None) where
+        the caller has to read the log itself. Yields nothing for small jobs."""
+        sizes = {n: zf.getinfo(n).file_size for n in names if n in zf.NameToInfo}
+        names = [n for n in names if sizes.get(n)]
+        if WORKERS < 2 or len(names) < 2 or sum(sizes.values()) < PARALLEL_EVTX_BYTES:
             return
 
-        logger.info(f"Found {len(candidates)} binary artifacts (EVTX/registry) to parse")
+        def contents():
+            for n in names:
+                try:
+                    yield n, zf.read(n)
+                except Exception:               # the caller tries again and reports why
+                    yield n, None
+        # "spawn": a fork of a server with running threads can hang.
+        with ProcessPoolExecutor(WORKERS, mp_context=multiprocessing.get_context("spawn")) as pool:
+            for name, result in _in_order(pool, _parse_evtx_job, contents(), WORKERS + 1):
+                try:
+                    yield result.result()
+                except Exception as e:
+                    logger.warning(f"Parallel reading of {name} failed, reading it again: {e}")
+                    yield None, None
 
-        evtx_count = 0
-        evtx_events = 0
-        reg_count = 0
-        for name, decoded, lower, basename in candidates:
+    def _parse_binary_artifacts(self, zf: zipfile.ZipFile,
+                                 names: list[str], data: dict) -> dict:
+        """
+        Parse every event log and registry hive among `names` into `data`
+        (`evtx_<log>`, `registry_<hive>`), for all ZIP formats. Nothing is
+        skipped for its size or number: a 69 KB log can hold the one event that
+        matters. Returns what was read, for the collection's metadata.
+        """
+        candidates = []
+        for name in names:
+            decoded = unquote(name).replace("\\", "/")
+            path = PurePosixPath(decoded)
+            is_log = decoded.lower().endswith(".evtx")
+            if name.endswith("/") or not (is_log or path.name.upper() in HIVE_NAMES):
+                continue
             try:
-                info = zf.getinfo(name)
+                candidates.append((name, decoded, path, is_log, zf.getinfo(name).file_size))
             except KeyError:
                 continue
-            if info.file_size == 0:
+        if not candidates:
+            return {}
+
+        # The important ones first: they give their names to the artifacts.
+        def priority(c):
+            _, decoded, path, is_log, _ = c
+            if path.name.upper() in ("SAM", "SYSTEM", "SOFTWARE", "SECURITY"):
+                return 0
+            return 1 if is_log and any(k in decoded.lower() for k in (
+                "security.evtx", "system.evtx", "powershell", "sysmon", "terminalservices",
+                "taskscheduler", "windows defender", "wmi-activity", "/application.evtx")) else 2
+        candidates.sort(key=priority)
+        logger.info(f"Found {len(candidates)} binary artifacts (EVTX/registry) to parse")
+
+        logs: dict[str, list] = {}
+        hives: dict[str, list] = {}
+        parsed = self._read_evtx_in_parallel(zf, [c[0] for c in candidates if c[3]])
+        for name, decoded, path, is_log, size in candidates:
+            if size == 0:
                 continue
-
-            if lower.endswith(".evtx"):
-                try:
-                    issues: list[str] = []
-                    found = _evtx_artifacts(data, decoded, _parse_evtx_bytes(zf.read(name), issues=issues))
-                    for issue in issues:
-                        note_limit(data, next(iter(found), decoded), issue)
-                    evtx_count += bool(found)
-                    for key, rows in found.items():
-                        evtx_events += len(rows)
-                        logger.info(f"  EVTX {decoded} ({info.file_size}B) → {key}: {len(rows)} events")
-                    data.update(found)
-                except Exception as e:
-                    logger.warning(f"  EVTX parse failed for {name}: {e}")
-                    note_limit(data, decoded, f"could not be read: {e}")
-
-            elif info.file_size < 500_000_000 and basename in (
-                "SAM", "SYSTEM", "SOFTWARE", "SECURITY",
-                "DEFAULT", "NTUSER.DAT", "USRCLASS.DAT"):
-                hive_name = basename.replace(".", "_")
-                try:
-                    raw = zf.read(name)
-                    issues = []
-                    entries = _parse_registry_bytes(raw, hive_name, issues=issues)
+            try:
+                if is_log:
+                    records, issues = next(parsed, (None, None))
+                    if records is None:         # not in parallel, or that did not work
+                        records, issues = _parse_evtx_job(zf.read(name))
+                    found = _evtx_artifacts({**data, **logs}, decoded, records)
+                    logs.update(found)
+                    key = next(iter(found), decoded)
+                elif size < 500_000_000:
+                    hive, issues = path.stem.upper(), []
+                    entries = _parse_registry_bytes(zf.read(name), hive, issues=issues)
+                    key = decoded
                     if entries:
-                        key = _unique_key(data, f"registry_{hive_name}", decoded)
-                        for issue in issues:
-                            note_limit(data, key, issue)
-                        data[key] = entries
-                        reg_count += 1
-                        logger.info(f"  Registry {hive_name} → {len(entries)} entries")
-                except Exception as e:
-                    logger.warning(f"  Registry parse failed for {name}: {e}")
-                    note_limit(data, decoded, f"could not be read: {e}")
-
-        if evtx_count or reg_count:
-            logger.info(f"Binary parsing: {evtx_count} EVTX files ({evtx_events} events), "
-                        f"{reg_count} registry hives")
+                        key = _unique_key({**data, **hives}, f"registry_{hive}", decoded)
+                        hives[key] = entries
+                    found = {key: entries}
+                else:
+                    note_limit(data, decoded, "registry file over 500 MB, not read")
+                    continue
+                for issue in issues:
+                    note_limit(data, key, issue)
+                for k, rows in found.items():
+                    logger.info(f"  {decoded} ({size} bytes) → {k}: {len(rows)} rows")
+            except Exception as e:
+                logger.warning(f"  Could not parse {name}: {e}")
+                note_limit(data, decoded, f"could not be read: {e}")
+        data.update(logs)
+        data.update(hives)
+        read = {"evtx_files": len(logs), "evtx_total_events": sum(map(len, logs.values())),
+                "registry_hives": len(hives), "registry_total_entries": sum(map(len, hives.values()))}
+        logger.info(f"Binary parsing: {read}")
+        return {"uploaded_files": [{"path": c[1], "size": c[4]} for c in candidates],
+                "binary_files_parsed": read}
 
     def _extract_targz(self, tar_path: Path) -> dict:
         """Parse tar.gz archives (Linux collector output)."""
@@ -1296,60 +1278,3 @@ class CollectorManager:
             ),
             "data": data,
         }
-
-    @staticmethod
-    def summarize_for_llm(data: dict, max_chars: int = 15000) -> str:
-        """
-        Create a compact summary of parsed collection data for LLM analysis.
-        Instead of truncating raw JSON, extracts the most important items
-        and creates a structured summary that fits in the context window.
-        """
-        sections = []
-        metadata = data.pop("_metadata", {})
-
-        if metadata:
-            sections.append(f"=== COLLECTION METADATA ===\n"
-                          f"Source: {metadata.get('source', 'unknown')}\n"
-                          f"Hostname: {metadata.get('hostname', 'unknown')}\n"
-                          f"Artifacts: {metadata.get('artifacts_collected', [])}\n")
-
-        for key, value in data.items():
-            if key.startswith("error") or key.startswith("warning"):
-                continue
-
-            section = f"\n=== {key.upper()} ===\n"
-
-            if isinstance(value, list):
-                section += f"Total items: {len(value)}\n"
-                # Take first N items (most recent/important)
-                sample = value[:20]
-                for item in sample:
-                    if isinstance(item, dict):
-                        # Create one-line summary per item
-                        line_parts = []
-                        for k, v in item.items():
-                            v_str = str(v)[:100]
-                            if v_str and v_str != "" and v_str != "None":
-                                line_parts.append(f"{k}={v_str}")
-                        if line_parts:
-                            section += "  " + " | ".join(line_parts[:6]) + "\n"
-                    else:
-                        section += f"  {str(item)[:200]}\n"
-
-                if len(value) > 20:
-                    section += f"  ... and {len(value) - 20} more items\n"
-
-            elif isinstance(value, dict):
-                section += json.dumps(value, indent=2, default=str)[:2000] + "\n"
-            elif isinstance(value, str):
-                section += value[:2000] + "\n"
-
-            sections.append(section)
-
-            # Check total size
-            total = sum(len(s) for s in sections)
-            if total > max_chars:
-                sections.append(f"\n=== TRUNCATED (total data exceeds {max_chars} chars) ===\n")
-                break
-
-        return "\n".join(sections)

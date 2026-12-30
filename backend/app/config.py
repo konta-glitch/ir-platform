@@ -14,8 +14,6 @@ class Settings(BaseSettings):
     # General
     log_level: str = "INFO"
     data_dir: str = "/app/data"
-    export_dir: str = "/app/exports"
-
     # ── Narrative pass (second LLM pass) ──
     # How many narrative batches run concurrently against the local LLM. The
     # batches are independent, so running them in parallel cuts wall-clock time
@@ -106,6 +104,7 @@ class Settings(BaseSettings):
 
     class Config:
         env_file = ".env"
+        extra = "ignore"            # a setting removed here must not stop the start
 
 
 @lru_cache

@@ -209,27 +209,3 @@ class CloudEscalator:
         """Check if Claude API key is configured."""
         key = self.settings.anthropic_api_key
         return bool(key and key != "sk-ant-XXXXXXXXXXXXXXXXXXXXX" and len(key) > 20)
-
-    def estimate_cost(self, items: list[EscalationItem]) -> dict:
-        """
-        Rough cost estimate for escalation.
-        Helps the analyst decide whether to approve cloud usage.
-        """
-        total_chars = sum(
-            len(item.question) + len(item.context)
-            for item in items
-        )
-        # Rough estimate: ~4 chars per token, input + output
-        est_input_tokens = total_chars / 4 + 500  # system prompt overhead
-        est_output_tokens = len(items) * 200  # ~200 tokens per answer
-
-        # Claude Sonnet pricing (approximate)
-        input_cost = (est_input_tokens / 1_000_000) * 3.0
-        output_cost = (est_output_tokens / 1_000_000) * 15.0
-
-        return {
-            "estimated_input_tokens": int(est_input_tokens),
-            "estimated_output_tokens": int(est_output_tokens),
-            "estimated_cost_usd": round(input_cost + output_cost, 4),
-            "questions_count": len(items),
-        }
