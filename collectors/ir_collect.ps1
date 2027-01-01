@@ -820,7 +820,7 @@ if ($AuditTrail) {
 
 if ($Loki -and $PrintConfig) { Write-Host "  loki.jsonl: findings of $Loki\loki.exe$(if ($Quick) { ' (process memory only)' })" }
 elseif ($Loki) {
-    Write-Host "  [*] Loki-RS scan. This can take an hour or more on a full disk."
+    Write-Host "  [*] Loki-RS scan. $(if ($Quick) { 'It takes 10 minutes at most.' } else { 'This can take an hour or more on a full disk.' })"
     # It reads signatures and exclusions from the folder it is started in.
     $run = Join-Path $env:TEMP "$Name.loki"
     New-Item -ItemType Directory -Path "$run\config" | Out-Null
@@ -828,17 +828,26 @@ elseif ($Loki) {
         Copy-Item -LiteralPath "$Loki\signatures" -Destination $run -Recurse
         [IO.File]::WriteAllLines("$run\config\excludes.cfg", [string[]]@([regex]::Escape($Out), [regex]::Escape($run)), $Utf8)
         $result = Join-Path $Out "loki.jsonl"
-        Push-Location $run
-        $arguments = @("--no-tui", "--no-log", "--no-html", "--jsonl", $result, "--folder", "$env:SystemDrive\")
+        $arguments = @("--no-tui", "--no-log", "--no-html", "--jsonl", "`"$result`"", "--folder", "$env:SystemDrive\")
         if ($Quick) { $arguments += "--no-fs" }
-        $answer = & "$Loki\loki.exe" $arguments 2>&1
+        $scan = Start-Process -FilePath "$Loki\loki.exe" -ArgumentList $arguments -WorkingDirectory $run -NoNewWindow -PassThru `
+            -RedirectStandardOutput "$run\out.txt" -RedirectStandardError "$run\err.txt" -ErrorAction Stop
+        $null = $scan.Handle      # without this there is no exit code later
+        $limit = if ($Quick) { 600000 } else { -1 }
+        if (-not $scan.WaitForExit($limit)) {
+            $scan.Kill(); $scan.WaitForExit()
+            Add-Note "loki" "partial" "stopped at the time limit of the quick mode: not every process was scanned"
+        }
         # 2 means that something was found.
-        if ($LASTEXITCODE -notin 0, 2) { Add-Note "loki" "error" "Loki-RS stopped with code ${LASTEXITCODE}: $(@($answer | Where-Object { "$_".Trim() })[-1])" }
+        elseif ($scan.ExitCode -notin 0, 2) {
+            $answer = @(Get-Content -LiteralPath "$run\out.txt", "$run\err.txt" | Where-Object { $_.Trim() })
+            Add-Note "loki" "error" "Loki-RS stopped with code $($scan.ExitCode): $(if ($answer) { $answer[-1] })"
+        }
         $found = if (Test-Path -LiteralPath $result) { @(Select-String -LiteralPath $result -Pattern '_match"' -SimpleMatch).Count } else { 0 }
         Write-Host "      $found match(es)"
     }
     catch { Add-Note "loki" "error" "Loki-RS could not be run: $(Get-FirstLine $_)" }
-    finally { Pop-Location; Remove-Item -LiteralPath $run -Recurse -Force -ErrorAction SilentlyContinue }
+    finally { Remove-Item -LiteralPath $run -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 if ($PrintConfig) {

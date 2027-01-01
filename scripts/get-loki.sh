@@ -37,6 +37,11 @@ for system in "$@"; do sum_of "$system" >/dev/null || { echo "Unknown system: $s
 ROOT=$(cd "$(dirname "$0")/.." && pwd)/tools/loki
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 get() { curl -fsSL --retry 3 "$1" -o "$2"; }
+# Git Bash on Windows has no unzip, but Windows has a tar that reads zip.
+unpack() {
+    if command -v unzip >/dev/null; then unzip -q "$1" -d "$2"
+    else mkdir -p "$2"; "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$1")" -C "$(cygpath -w "$2")"; fi
+}
 sha() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 
 echo "Lists of signature-base"
@@ -46,7 +51,7 @@ for f in filename-iocs.txt hash-iocs.txt c2-iocs.txt; do
 done
 echo "YARA-Forge Core rules"
 get https://github.com/YARAHQ/yara-forge/releases/latest/download/yara-forge-rules-core.zip "$TMP/rules.zip"
-unzip -q "$TMP/rules.zip" -d "$TMP/rules"
+unpack "$TMP/rules.zip" "$TMP/rules"
 rules=$(find "$TMP/rules" -name '*.yar' | head -n 1)
 [ -s "$rules" ] || { echo "The YARA-Forge package holds no rules" >&2; exit 1; }
 
@@ -57,7 +62,7 @@ for system in "$@"; do
     get "https://github.com/Neo23x0/Loki-RS/releases/download/$VERSION/$name" "$TMP/$name"
     [ "$(sha "$TMP/$name")" = "$(sum_of "$system")" ] || { echo "Wrong SHA-256 of $name: not installed" >&2; exit 1; }
     new="$TMP/$system"; mkdir "$new"
-    if [ $ext = zip ]; then unzip -q "$TMP/$name" -d "$new"; else tar -xzf "$TMP/$name" -C "$new"; fi
+    if [ $ext = zip ]; then unpack "$TMP/$name" "$new"; else tar -xzf "$TMP/$name" -C "$new"; fi
     program=$(find "$new" -type f \( -name loki -o -name loki.exe \) | head -n 1)
     [ -n "$program" ] || { echo "No program in $name" >&2; exit 1; }
     from=$(dirname "$program")

@@ -63,7 +63,8 @@ OUT="$WORK/$NAME"
 TMP="$WORK/tmp"
 mkdir "$OUT" "$TMP" || exit 1
 trap 'rm -rf "$WORK"' EXIT
-trap 'echo; echo "Interrupted, nothing was kept." >&2; exit 130' INT TERM HUP
+job=
+trap '[ -z "$job" ] || kill $job 2>/dev/null; echo; echo "Interrupted, nothing was kept." >&2; exit 130' INT TERM HUP
 : > "$TMP/log"
 
 TAB=$(printf '\t')
@@ -118,6 +119,7 @@ limited() {
       kill $job 2>/dev/null ) >/dev/null 2>&1 & guard=$!
     wait $job 2>/dev/null; code=$?
     kill $guard 2>/dev/null; wait $guard 2>/dev/null
+    job=
     [ $code -lt 128 ] || missing "stopped after $secs seconds"
     return $code
 }
@@ -845,16 +847,19 @@ fi
 if [ -n "$LOKI" ] && $SHOW; then
     echo "  loki                     findings of $LOKI/loki$($QUICK && echo ' (process memory only)')"
 elif [ -n "$LOKI" ]; then
-    echo "  [*] Loki-RS scan. This can take an hour or more on a full disk."
+    echo "  [*] Loki-RS scan. $($QUICK && echo "It takes 10 minutes at most." || echo "This can take an hour or more on a full disk.")"
     # It reads signatures and exclusions from the folder it is started in.
     mkdir -p "$TMP/loki/config" && cp -R "$LOKI/signatures" "$TMP/loki/"
     printf '%s\n' "$WORK" | sed 's/[][\.*^$+?(){}|]/\\&/g; s/^/^/' > "$TMP/loki/config/excludes.cfg"
     set -- --no-tui --no-log --no-html --jsonl "$OUT/loki.jsonl" --folder /
     $QUICK && set -- "$@" --no-fs
     $MAC && note loki partial "macOS does not let a program read the memory of others: process memory was mostly not scanned"
-    (cd "$TMP/loki" && exec "$LOKI/loki" "$@") > "$TMP/loki_out" 2>&1 </dev/null
-    # 2 means that something was found.
-    code=$?; [ $code = 0 ] || [ $code = 2 ] || note loki error "Loki-RS stopped with code $code: $(grep . "$TMP/loki_out" | tail -n 1 | tr '\t' ' ' | cut -c1-200)"
+    run_loki() { cd "$TMP/loki" && exec "$LOKI/loki" "$@" > "$TMP/loki_out" 2>&1 </dev/null; }
+    if $QUICK; then limited 600 run_loki "$@"; else (run_loki "$@"); fi
+    # 2 means that something was found, 143 that the time was up.
+    code=$?
+    if $QUICK && [ $code = 143 ]; then note loki partial "stopped after 10 minutes, the limit of the quick mode: not every process was scanned"
+    elif [ $code != 0 ] && [ $code != 2 ]; then note loki error "Loki-RS stopped with code $code: $(grep . "$TMP/loki_out" | tail -n 1 | tr '\t' ' ' | cut -c1-200)"; fi
     rm -rf "$TMP/loki"
     echo "      $(grep -c '_match"' "$OUT/loki.jsonl" 2>/dev/null) match(es)"
 fi

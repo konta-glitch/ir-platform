@@ -240,7 +240,9 @@ def test_unreadable_original_files_are_reported(tmp_path):
 
 def test_archive_cannot_write_outside_its_folder(tmp_path):
     data = read(make_archive(tmp_path / "a.tar.gz", {"disk/C/Users/x/../../../../evil.lnk": b"x"}))
-    assert "lnk" not in data and "_parse_limits" not in data
+    assert "lnk" not in data
+    # Without YARA rules (CI) that is reported as well; nothing else may be.
+    assert {l["artifact"] for l in data.get("_parse_limits", [])} <= {"yara"}
 
 
 # ── Loki-RS ──
