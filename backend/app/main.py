@@ -808,6 +808,6 @@ async def download_incident_report_html(incident_id: str):
     from fastapi.responses import HTMLResponse
     from app.investigation_chain import build_chain
     return HTMLResponse(
-        generate_html(generate_report(incident), build_chain(incident)),
+        generate_html(generate_report(incident), build_chain(incident), await orchestrator.agent.inventory(incident.id)),
         headers={"Content-Disposition": f'attachment; filename="IR-{incident.id}-report.html"'},
     )

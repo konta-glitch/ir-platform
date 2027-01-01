@@ -1906,6 +1906,9 @@ function CollectorPanel({ onResult, onLost }) {
           <div style={{ marginTop: 4 }}><b>macOS:</b> give Terminal Full Disk Access first (System Settings, Privacy & Security), or some files stay unreadable</div>
           <div style={{ marginTop: 4 }}><b>Quick:</b> <code style={{ color: C.text }}>-Quick</code> or <code style={{ color: C.text }}>--quick</code> takes the live state and persistence only</div>
           <div style={{ marginTop: 4 }}><b>YARA:</b> <code style={{ color: C.text }}>-CollectFiles</code> or <code style={{ color: C.text }}>--collect-files</code> also copies suspicious files</div>
+          <div style={{ marginTop: 4 }}><b>Loki-RS:</b> <code style={{ color: C.text }}>-Loki DIR</code> or <code style={{ color: C.text }}>--loki DIR</code> also scans all files and the memory of running programs; <code style={{ color: C.text }}>scripts/get-loki.sh</code> prepares the folder</div>
+          <div style={{ marginTop: 4 }}><b>All files:</b> <code style={{ color: C.text }}>-AuditTrail</code> or <code style={{ color: C.text }}>--audit-trail</code> also lists every file on the disk</div>
+          <div style={{ marginTop: 4 }}><b>What is taken:</b> <code style={{ color: C.text }}>-PrintConfig</code> or <code style={{ color: C.text }}>--print-config</code> only shows the list</div>
           <div style={{ marginTop: 4 }}>The archive is written to the folder you run it from. It holds personal data.</div>
         </div>
       </Card>

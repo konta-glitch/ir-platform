@@ -127,10 +127,30 @@ it on the examined computer and upload the archive it writes to the current fold
 | Linux | `sudo sh ir_collect.sh` | `sh`, `awk`, `tar` |
 | macOS | `sudo sh ir_collect.sh`, with Full Disk Access for Terminal | nothing more |
 
-`-Quick` / `--quick` takes only the live state and persistence. `-CollectFiles` /
-`--collect-files` also copies suspicious files, so that YARA has content to scan.
-Password hashes are never collected, but the archive does hold command history,
-logins and file names: get authorisation first.
+| Windows | Linux, macOS | |
+|---|---|---|
+| `-Quick` | `--quick` | only the live state and persistence |
+| `-CollectFiles` | `--collect-files` | also copies suspicious files, for YARA |
+| `-Loki DIR` | `--loki DIR` | also scans all files and process memory with Loki-RS |
+| `-AuditTrail` | `--audit-trail` | also lists every file on the disk |
+| `-PrintConfig` | `--print-config` | only shows what would be collected |
+
+What is covered: processes with their libraries (Windows) or open files, network,
+shared folders, firewall rules, autostart, accounts, event logs and journal,
+Prefetch, Amcache, Shimcache, UserAssist, shellbags, shortcuts, Jump Lists, SRUM,
+ETL, browser history and downloads, names inside archives, and that mail,
+calendars and SSH keys exist.
+
+[Loki-RS](https://github.com/Neo23x0/Loki-RS) scans on the examined computer, where
+the memory of its programs is. `./scripts/get-loki.sh windows-x86_64` puts it with
+current rules in `tools/loki/`; take that folder along. On macOS it can scan files
+but hardly any memory, and a full disk can take an hour or more.
+
+Not collected: password hashes, saved passwords, cookies, private keys and the
+content of mail. The archive does hold command history, visited pages, logins and
+file names: get authorisation first. On Windows, files that the system keeps locked
+are read from a temporary shadow copy, which is deleted afterwards; `-NoShadowCopy`
+prevents that, and then Amcache and SRUM are missing.
 
 What a script could not read is listed in the report under Data Coverage. CI runs
 both scripts on real Windows, Linux and macOS machines and reads the results.

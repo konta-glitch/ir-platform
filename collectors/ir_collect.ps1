@@ -20,6 +20,20 @@
 .PARAMETER CollectFiles
     Also copy suspicious program files, so that YARA has content to scan.
 
+.PARAMETER Loki
+    Folder of Loki-RS (scripts/get-loki.sh). Also scans all files and the memory
+    of running programs. With -Quick only the memory.
+
+.PARAMETER AuditTrail
+    Also list every file on the local disks.
+
+.PARAMETER NoShadowCopy
+    Do not make a temporary shadow copy for files that Windows keeps locked
+    (Amcache, SRUM). They are then missing.
+
+.PARAMETER PrintConfig
+    Only show what would be collected.
+
 .PARAMETER OutputDir
     Folder for the ZIP. Default: the current folder.
 
@@ -45,6 +59,10 @@ param(
     [switch]$CollectFiles,
     [string]$OutputDir = "",
     [int]$MaxFileMB = 32,
+    [string]$Loki = "",
+    [switch]$AuditTrail,
+    [switch]$NoShadowCopy,
+    [switch]$PrintConfig,
     [switch]$NoZip
 )
 
@@ -61,10 +79,17 @@ if (-not (Test-Path -LiteralPath $OutputDir -PathType Container)) {
     exit 2
 }
 $OutputDir = (Resolve-Path -LiteralPath $OutputDir).ProviderPath
+if ($Loki) {
+    if (-not (Test-Path -LiteralPath "$Loki\loki.exe") -or -not (Test-Path -LiteralPath "$Loki\signatures")) {
+        Write-Host "No loki.exe and signatures folder in $Loki" -ForegroundColor Red
+        exit 2
+    }
+    $Loki = (Resolve-Path -LiteralPath $Loki).ProviderPath
+}
 $Name = "IR_{0}_{1}" -f $env:COMPUTERNAME, (Get-Date).ToUniversalTime().ToString("yyyyMMdd_HHmmss")
 # Always a new folder of our own: only this one is deleted at the end.
 $Out = Join-Path $OutputDir $Name
-try { New-Item -ItemType Directory -Path $Out -ErrorAction Stop | Out-Null }
+try { if (-not $PrintConfig) { New-Item -ItemType Directory -Path $Out -ErrorAction Stop | Out-Null } }
 catch { Write-Host "Cannot write to ${OutputDir}: $($_.Exception.Message)" -ForegroundColor Red; exit 2 }
 
 $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -74,7 +99,8 @@ $Utf8 = New-Object System.Text.UTF8Encoding($false)
 
 Write-Host ""
 Write-Host "  IR Collector - $env:COMPUTERNAME"
-Write-Host "  Mode: $(if ($Quick) { 'quick' } else { 'full' })$(if ($CollectFiles) { ', with file content' })"
+Write-Host "  Mode: $(if ($Quick) { 'quick' } else { 'full' })$(if ($CollectFiles) { ', with file content' })$(if ($Loki) { ', with Loki-RS' })"
+if ($PrintConfig) { Write-Host "  Nothing is collected now. Lists and original files:" }
 
 # ---- Helpers ----------------------------------------------------------------
 
@@ -94,6 +120,7 @@ function Save-Json([string]$File, $Rows) {
 }
 
 function Collect([string]$Artifact, [scriptblock]$Action) {
+    if ($PrintConfig) { Write-Host "  $Artifact"; return }
     Write-Host ("  [*] {0,-26}" -f $Artifact) -NoNewline
     $script:Missing = @()
     $Error.Clear()
@@ -222,6 +249,20 @@ Collect "processes" {
     }
 }
 
+Collect "loaded_modules" {
+    # Libraries inside programs, except those in the folders of Windows itself.
+    $seen = @{}
+    foreach ($p in (Get-Process -ErrorAction SilentlyContinue)) {
+        foreach ($m in $p.Modules) {
+            $f = $m.FileName
+            if (-not $f -or $f -eq $p.Path -or $f -match '^[A-Z]:\\Windows\\(System32|SysWOW64|WinSxS|assembly|SystemApps|Microsoft\.NET)\\') { continue }
+            if (-not $seen.ContainsKey($f)) { $seen[$f] = New-Object System.Collections.ArrayList }
+            [void]$seen[$f].Add("$($p.ProcessName) ($($p.Id))")
+        }
+    }
+    foreach ($f in $seen.Keys) { @{ path = $f; signed_by = Get-Signer $f; processes = @($seen[$f] | Select-Object -First 10) -join ", "; process_count = $seen[$f].Count } }
+}
+
 $Names = @{}
 Get-Process -ErrorAction SilentlyContinue | ForEach-Object { $Names[[int]$_.Id] = $_ }
 function Join-Address($Address, $Port) { if ("$Address".Contains(":")) { "[$Address]:$Port" } else { "${Address}:$Port" } }
@@ -255,6 +296,36 @@ Collect "hosts_and_resolver" {
     $f = "$env:SystemRoot\System32\drivers\etc\hosts"
     (Read-Lines $f 100000) | Where-Object { $_ -match '^\s*[^#\s]' } | ForEach-Object { @{ path = $f; line = $_ } }
     Get-DnsClientServerAddress | Where-Object { $_.ServerAddresses } | ForEach-Object { @{ path = $_.InterfaceAlias; line = $_.ServerAddresses -join ", " } }
+}
+Collect "shared_folders" {
+    Get-SmbShare | ForEach-Object {
+        $access = @(Get-SmbShareAccess -Name $_.Name -ErrorAction SilentlyContinue | ForEach-Object { "$($_.AccountName): $($_.AccessControlType) $($_.AccessRight)" })
+        @{ name = $_.Name; path = $_.Path; type = "smb"; description = $_.Description; special = $_.Special; access = $access -join "; " }
+    }
+}
+Collect "smb_sessions" {
+    Get-SmbSession | ForEach-Object { @{ kind = "connected to this computer"; computer = $_.ClientComputerName; user = $_.ClientUserName; open_files = $_.NumOpens; seconds = $_.SecondsExists } }
+    Get-SmbOpenFile | ForEach-Object { @{ kind = "file opened from the network"; computer = $_.ClientComputerName; user = $_.ClientUserName; path = $_.Path } }
+    Get-SmbConnection | ForEach-Object { @{ kind = "connected from this computer"; computer = $_.ServerName; share = $_.ShareName; user = $_.UserName } }
+}
+Collect "firewall_rules" {
+    # Straight from the registry: Get-NetFirewallRule needs minutes for the same.
+    foreach ($k in "HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules", "HKLM:\SOFTWARE\Policies\Microsoft\WindowsFirewall\FirewallRules") {
+        $key = Get-Item -LiteralPath $k -ErrorAction SilentlyContinue
+        if (-not $key) { continue }
+        foreach ($n in $key.GetValueNames()) {
+            $f = @{}
+            foreach ($part in "$($key.GetValue($n))".Split("|")) {
+                $i = $part.IndexOf("=")
+                if ($i -gt 0) { $a = $part.Substring(0, $i); $v = $part.Substring($i + 1); $f[$a] = if ($f[$a]) { "$($f[$a]), $v" } else { $v } }
+            }
+            @{
+                name = $f["Name"]; id = $n; enabled = ($f["Active"] -eq "TRUE"); action = $f["Action"]; direction = $f["Dir"]; protocol = $f["Protocol"]
+                local_port = "$($f['LPort'])$($f['LPort2_10'])"; remote_port = $f["RPort"]; remote_address = $f["RA4"]
+                program = [Environment]::ExpandEnvironmentVariables("$($f['App'])"); service = $f["Svc"]; from_policy = $k -like "*Policies*"
+            }
+        }
+    }
 }
 Collect "logged_in_users" {
     Get-CimInstance Win32_LogonSession | ForEach-Object {
@@ -414,6 +485,8 @@ Collect "defender_detections" {
 # The original .evtx files: every detection and Sigma rule of the platform works
 # on them. Texts from Get-WinEvent, cut to 500 characters, matched almost none.
 
+if ($PrintConfig) { Write-Host "  evtx\ $(if ($Quick) { 'the last 3 days of the main event logs' } else { 'every event log that is not empty' })" }
+else {
 Write-Host ("  [*] {0,-26}" -f "event logs") -NoNewline
 $EvtxDir = Join-Path $Out "evtx"
 New-Item -ItemType Directory -Path $EvtxDir | Out-Null
@@ -440,45 +513,124 @@ foreach ($l in $Logs) {
 }
 if ($Quick) { Add-Note "event logs" "partial" "quick mode: only the last 3 days of the main logs" }
 Write-Host " $done of $($Logs.Count) logs" -ForegroundColor Green
+}
 
 # ---- Slower parts -------------------------------------------------------------------------
 
 if (-not $Quick) {
-    Write-Host ("  [*] {0,-26}" -f "registry hives") -NoNewline
-    # Not SAM and SECURITY: they hold password hashes and the platform does not need them.
-    $hives = Join-Path $Out "registry"
-    New-Item -ItemType Directory -Path $hives | Out-Null
-    $done = @()
-    foreach ($h in "SYSTEM", "SOFTWARE") {
-        $answer = & reg.exe save "HKLM\$h" (Join-Path $hives $h) /y 2>&1
-        if ($LASTEXITCODE -eq 0) { $done += $h } else { Add-Note "registry_$h" "error" "could not be saved: $(@($answer)[0])" }
-    }
-    Write-Host " $(if ($done) { $done -join ', ' } else { 'not collected' })" -ForegroundColor $(if ($done) { "Green" } else { "Yellow" })
+    # Original files, under disk\C\... as they lie on the disk. The platform reads
+    # Prefetch, Amcache, Shimcache, UserAssist, shellbags, shortcuts, Jump Lists,
+    # SRUM, PCA, ETL and browser history from them. Not SAM and SECURITY (password
+    # hashes), and from browsers never passwords or cookies.
+    $W = $env:SystemRoot
+    $Wanted = @("$W\Prefetch\*.pf", "$W\AppCompat\Programs\Amcache.hve", "$W\AppCompat\Programs\Amcache.hve.LOG?", "$W\appcompat\pca\*.txt",
+        "$W\System32\sru\SRUDB.dat", "$W\System32\LogFiles\WMI\*.etl", "$W\System32\WDI\LogFiles\*.etl",
+        "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Startup\*.lnk")
+    $InProfile = @("AppData\Roaming\Microsoft\Windows\Recent\*.lnk", "AppData\Roaming\Microsoft\Windows\Recent\AutomaticDestinations\*",
+        "AppData\Roaming\Microsoft\Windows\Recent\CustomDestinations\*", "AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\*.lnk",
+        "Desktop\*.lnk", "Downloads\*.lnk",
+        "AppData\Local\Google\Chrome\User Data\*\History", "AppData\Local\Microsoft\Edge\User Data\*\History",
+        "AppData\Local\BraveSoftware\Brave-Browser\User Data\*\History", "AppData\Local\Vivaldi\User Data\*\History",
+        "AppData\Local\Chromium\User Data\*\History", "AppData\Roaming\Opera Software\*\History",
+        "AppData\Roaming\Mozilla\Firefox\Profiles\*\places.sqlite", "AppData\Roaming\Mozilla\Firefox\Profiles\*\places.sqlite-wal")
 
-    Collect "prefetch" {
-        Get-ChildItem "$env:SystemRoot\Prefetch" -Filter "*.pf" -ErrorAction Stop | ForEach-Object {
-            @{ name = $_.Name; size = $_.Length; created = Get-Utc $_.CreationTime; last_run = Get-Utc $_.LastWriteTime }
-        }
+    if ($PrintConfig) {
+        Write-Host "  disk\ original files:"
+        foreach ($f in @("$W\System32\config\SYSTEM", "$W\System32\config\SOFTWARE") + $Wanted) { Write-Host "      $f" }
+        foreach ($f in @("NTUSER.DAT", "AppData\Local\Microsoft\Windows\UsrClass.dat") + $InProfile) { Write-Host "      <every user>\$f" }
+        Write-Host "      $W\INF\setupapi.dev*.log"
     }
 
-    Collect "userassist" {
-        Get-ChildItem Registry::HKEY_USERS | Where-Object { $_.PSChildName -match '^S-1-(5-21|12-1)-[\d-]+$' } | ForEach-Object {
-            $sid = $_.PSChildName
-            Get-ChildItem "Registry::HKEY_USERS\$sid\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\UserAssist" | ForEach-Object {
-                $k = Get-Item -LiteralPath "$($_.PSPath)\Count"
-                foreach ($n in $k.GetValueNames()) {
-                    $plain = -join ($n.ToCharArray() | ForEach-Object {
-                        $c = [int]$_
-                        if (($c -ge 65 -and $c -le 77) -or ($c -ge 97 -and $c -le 109)) { [char]($c + 13) }
-                        elseif (($c -ge 78 -and $c -le 90) -or ($c -ge 110 -and $c -le 122)) { [char]($c - 13) }
-                        else { $_ }
-                    })
-                    $b = [byte[]]$k.GetValue($n)
-                    if ($plain -like "UEME_*") { continue }
-                    @{ sid = $sid; path = $plain; run_count = if ($b.Length -ge 8) { [BitConverter]::ToInt32($b, 4) } else { 0 }; last_executed = Get-FileTimeUtc $b 60 }
-                }
+    # C:\a\b -> <collection>\disk\C\a\b, with the folders made.
+    function Get-Target([string]$Path) {
+        $t = Join-Path $Out ("disk\" + $Path.Replace(":", ""))
+        [void][IO.Directory]::CreateDirectory((Split-Path $t -Parent))
+        $t
+    }
+    function Copy-Shared([string]$From, [string]$To) {
+        $in = New-Object IO.FileStream($From, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]"ReadWrite,Delete")
+        try { $o = [IO.File]::Create($To); try { $in.CopyTo($o) } finally { $o.Dispose() } } finally { $in.Dispose() }
+    }
+    # Files that Windows keeps locked are read from a shadow copy that exists only
+    # for as long as this takes. Windows deletes the oldest shadow copy when the
+    # space for them runs out, and those can be evidence: then none is made.
+    $script:Shadow = $null
+    $script:ShadowProblem = ""
+    function Get-ShadowPath {
+        if ($script:Shadow) { return $script:Shadow.link }
+        if ($script:ShadowProblem) { return "" }
+        if ($NoShadowCopy) { $script:ShadowProblem = "locked by Windows, and no shadow copy was wanted"; return "" }
+        if (-not $IsAdmin) { $script:ShadowProblem = "locked by Windows; needs Administrator"; return "" }
+        $volume = Get-CimInstance Win32_Volume -Filter "DriveLetter='$env:SystemDrive'"
+        if (@(Get-CimInstance Win32_ShadowCopy | Where-Object { $_.VolumeName -eq $volume.DeviceID })) {
+            $space = Get-CimInstance Win32_ShadowStorage | Where-Object { $_.Volume.DeviceID -eq $volume.DeviceID } | Select-Object -First 1
+            if (-not $space -or ($space.MaxSpace - $space.UsedSpace) -lt 2GB) {
+                $script:ShadowProblem = "locked by Windows; no shadow copy was made because it could push out an older one"
+                return ""
             }
         }
+        $made = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = "$env:SystemDrive\"; Context = "ClientAccessible" }
+        $copy = if ($made -and $made.ReturnValue -eq 0) { Get-CimInstance Win32_ShadowCopy | Where-Object { $_.ID -eq $made.ShadowID } }
+        if (-not $copy) { $script:ShadowProblem = "locked by Windows, and a shadow copy could not be made (code $($made.ReturnValue))"; return "" }
+        $link = Join-Path $env:TEMP "$Name.shadow"
+        & cmd.exe /c mklink /d "$link" "$($copy.DeviceObject)\" 2>&1 | Out-Null
+        $script:Shadow = @{ copy = $copy; link = $link }
+        $link
+    }
+    function Remove-Shadow {
+        if (-not $script:Shadow) { return }
+        if (Test-Path -LiteralPath $script:Shadow.link) { & cmd.exe /c rmdir "$($script:Shadow.link)" 2>&1 | Out-Null }     # the link, not what is behind it
+        Remove-CimInstance -InputObject $script:Shadow.copy -ErrorAction SilentlyContinue
+        if (Get-CimInstance Win32_ShadowCopy | Where-Object { $_.ID -eq $script:Shadow.copy.ID }) { Add-Missing "the temporary shadow copy $($script:Shadow.copy.ID) could not be deleted" }
+        $script:Shadow = $null
+    }
+
+    Collect "copied_artifacts" {
+        try {
+            foreach ($h in "SYSTEM", "SOFTWARE") {
+                $path = "$W\System32\config\$h"
+                $answer = & reg.exe save "HKLM\$h" (Get-Target $path) /y 2>&1
+                if ($LASTEXITCODE -eq 0) { @{ path = $path; how = "registry export" } } else { Add-Missing "$path could not be saved: $(@($answer)[0])" }
+            }
+            $list = New-Object System.Collections.ArrayList
+            foreach ($u in $Users) {
+                # The registry of someone who is logged in is locked, but Windows exports it.
+                foreach ($h in @(@("$($u.sid)", "NTUSER.DAT"), @("$($u.sid)_Classes", "AppData\Local\Microsoft\Windows\UsrClass.dat"))) {
+                    $path = Join-Path $u.home $h[1]
+                    if (Test-Path "Registry::HKEY_USERS\$($h[0])") {
+                        $answer = & reg.exe save "HKU\$($h[0])" (Get-Target $path) /y 2>&1
+                        if ($LASTEXITCODE -eq 0) { @{ path = $path; how = "registry export" } } else { Add-Missing "$path could not be saved: $(@($answer)[0])" }
+                    }
+                    elseif (Test-Path -LiteralPath $path) { [void]$list.Add($path) }
+                }
+            }
+            $patterns = $Wanted + @($Users | ForEach-Object { foreach ($f in $InProfile) { Join-Path $_.home $f } })
+            foreach ($p in $patterns) { Get-ChildItem -Path $p -File -Force -ErrorAction SilentlyContinue | ForEach-Object { [void]$list.Add($_.FullName) } }
+            foreach ($path in ($list | Select-Object -Unique)) {
+                $f = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+                if (-not $f) { continue }
+                if ($f.Extension -eq ".etl" -and $f.Length -gt 64MB) { Add-Missing "$path was not copied: over 64 MB"; continue }
+                $target = Get-Target $path
+                $how = "copy"
+                try { Copy-Shared $path $target }
+                catch {
+                    $why = Get-FirstLine $_
+                    $how = "shadow copy"
+                    $link = Get-ShadowPath
+                    try {
+                        if (-not $link) { throw $script:ShadowProblem }
+                        Copy-Shared (Join-Path $link $path.Substring(3)) $target
+                    }
+                    catch {
+                        Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+                        Add-Missing "$path could not be copied: $(if ($link) { "$why / $(Get-FirstLine $_)" } else { $script:ShadowProblem })"
+                        continue
+                    }
+                }
+                @{ path = $path; size = $f.Length; modified = Get-Utc $f.LastWriteTime; created = Get-Utc $f.CreationTime; how = $how }
+            }
+        }
+        finally { Remove-Shadow }
     }
 
     Collect "bam_dam" {
@@ -527,6 +679,45 @@ if (-not $Quick) {
         }
     }
 
+    # That they exist, and since when. Mail and private keys are not copied.
+    Collect "personal_files" {
+        foreach ($u in $Users) {
+            $places = "Desktop", "Documents", "Downloads", ".ssh", "AppData\Local\Microsoft\Outlook", "AppData\Roaming\Thunderbird\Profiles" | ForEach-Object { Join-Path $u.home $_ }
+            foreach ($d in $places) {
+                Get-ChildItem -LiteralPath $d -Recurse -Force -File -ErrorAction SilentlyContinue | ForEach-Object {
+                    $f = $_; $detail = ""
+                    $kind = switch -Regex ($f.FullName) { '\.ics$' { "calendar"; break } '\.(pst|ost|eml|msg|mbox)$|\\(Inbox|Sent)$' { "mail"; break } '\\\.ssh\\' { "ssh file"; break } default { "" } }
+                    if (-not $kind) { return }
+                    if ($kind -eq "calendar" -and $f.Length -lt 5MB) {
+                        $detail = @([regex]::Matches([IO.File]::ReadAllText($f.FullName), 'https?://[^\s"<>\\;]+') | ForEach-Object { $_.Value } | Select-Object -Unique -First 3) -join " "
+                    }
+                    if ($kind -eq "ssh file" -and $f.Length -lt 1MB) {
+                        $text = [IO.File]::ReadAllText($f.FullName)
+                        if ($text -match 'PRIVATE KEY') {
+                            $kind = "ssh private key"
+                            # "none" is the cipher name at the start of an OpenSSH key without a password.
+                            $detail = if ($text -match 'ENCRYPTED') { "protected by a password" } elseif ($text -match 'OPENSSH' -and $text -notmatch 'b3BlbnNzaC1rZXktdjEAAAAABG5vbmU') { "protected by a password" } else { "not protected by a password" }
+                        }
+                        elseif ($text -match '^(ssh-|ecdsa-)') { $kind = "ssh public key" }
+                    }
+                    @{ user = $u.name; path = $f.FullName; kind = $kind; size = $f.Length; modified = Get-Utc $f.LastWriteTime; created = Get-Utc $f.CreationTime; detail = $detail }
+                }
+            }
+        }
+    }
+
+    # What is inside recent ZIP files, by name.
+    Collect "archive_contents" {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $archives = @($script:Recent | Where-Object { $_.Extension -match '^\.(zip|jar|war)$' })
+        if ($archives.Count -gt 200) { Add-Missing "only the newest 200 of $($archives.Count) archives were opened" }
+        foreach ($a in ($archives | Select-Object -First 200)) {
+            try { $zip = [IO.Compression.ZipFile]::OpenRead($a.FullName) } catch { Add-Missing "$($a.FullName) could not be opened"; continue }
+            try { $zip.Entries | Select-Object -First 1000 | ForEach-Object { @{ archive = $a.FullName; path = $_.FullName; size = $_.Length } } }
+            finally { $zip.Dispose() }
+        }
+    }
+
     Collect "defender_mplogs" {
         $d = "$env:ProgramData\Microsoft\Windows Defender\Support"
         Get-ChildItem -LiteralPath $d -Filter "MPLog-*.log" -ErrorAction Stop | Sort-Object LastWriteTime -Descending | Select-Object -First 5 | ForEach-Object {
@@ -545,7 +736,7 @@ if (-not $Quick) {
     Collect "hotfixes" { Get-HotFix | ForEach-Object { @{ id = $_.HotFixID; description = $_.Description; installed = Get-Utc $_.InstalledOn; by = $_.InstalledBy } } }
 
     # Device installation log (USB history). The platform reads it as it is.
-    Get-ChildItem "$env:SystemRoot\INF" -Filter "setupapi.dev*.log" -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-ChildItem "$env:SystemRoot\INF" -Filter "setupapi.dev*.log" -ErrorAction SilentlyContinue | Where-Object { -not $PrintConfig } | ForEach-Object {
         try { Copy-Item -LiteralPath $_.FullName -Destination $Out -ErrorAction Stop }
         catch { Add-Note $_.Name "error" "could not be copied: $($_.Exception.Message)" }
     }
@@ -591,6 +782,68 @@ if ($CollectFiles) {
             @{ stored_as = $stored; original_path = $path; size = $f.Length; sha256 = $sha; modified = Get-Utc $f.LastWriteTime; created = Get-Utc $f.CreationTime }
         }
     }
+}
+
+# ---- Every file on the local disks ----------------------------------------------------------------
+
+if ($AuditTrail) {
+    if ($PrintConfig) { Write-Host "  audit_trail.csv: path, size, modified, created of every file on the local disks" }
+    else {
+        Write-Host ("  [*] {0,-26}" -f "audit_trail") -NoNewline
+        $writer = New-Object IO.StreamWriter((Join-Path $Out "audit_trail.csv"), $false, $Utf8)
+        $writer.WriteLine("path,size,modified,created")
+        $count = 0; $denied = 0
+        $todo = New-Object System.Collections.Generic.Stack[string]
+        Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object { $todo.Push("$($_.DeviceID)\") }
+        while ($todo.Count) {
+            $d = New-Object IO.DirectoryInfo($todo.Pop())
+            try {
+                foreach ($e in $d.EnumerateFileSystemInfos()) {
+                    # Links lead to folders that are listed anyway, or in circles.
+                    if ($e.Attributes -band [IO.FileAttributes]::Directory) {
+                        if (-not ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $e.FullName -ne $Out) { $todo.Push($e.FullName) }
+                        continue
+                    }
+                    $writer.WriteLine(('"{0}",{1},{2},{3}' -f $e.FullName, $e.Length, (Get-Utc $e.LastWriteTime), (Get-Utc $e.CreationTime)))
+                    $count++
+                }
+            }
+            catch { $denied++ }
+        }
+        $writer.Dispose()
+        if ($denied) { Add-Note "audit_trail" "partial" "$denied folders could not be opened" }
+        Write-Host " $count" -ForegroundColor Green
+    }
+}
+
+# ---- Loki-RS: YARA and known-bad lists over files and process memory ----------------------------------
+
+if ($Loki -and $PrintConfig) { Write-Host "  loki.jsonl: findings of $Loki\loki.exe$(if ($Quick) { ' (process memory only)' })" }
+elseif ($Loki) {
+    Write-Host "  [*] Loki-RS scan. This can take an hour or more on a full disk."
+    # It reads signatures and exclusions from the folder it is started in.
+    $run = Join-Path $env:TEMP "$Name.loki"
+    New-Item -ItemType Directory -Path "$run\config" | Out-Null
+    try {
+        Copy-Item -LiteralPath "$Loki\signatures" -Destination $run -Recurse
+        [IO.File]::WriteAllLines("$run\config\excludes.cfg", [string[]]@([regex]::Escape($Out), [regex]::Escape($run)), $Utf8)
+        $result = Join-Path $Out "loki.jsonl"
+        Push-Location $run
+        $arguments = @("--no-tui", "--no-log", "--no-html", "--jsonl", $result, "--folder", "$env:SystemDrive\")
+        if ($Quick) { $arguments += "--no-fs" }
+        $answer = & "$Loki\loki.exe" $arguments 2>&1
+        # 2 means that something was found.
+        if ($LASTEXITCODE -notin 0, 2) { Add-Note "loki" "error" "Loki-RS stopped with code ${LASTEXITCODE}: $(@($answer | Where-Object { "$_".Trim() })[-1])" }
+        $found = if (Test-Path -LiteralPath $result) { @(Select-String -LiteralPath $result -Pattern '_match"' -SimpleMatch).Count } else { 0 }
+        Write-Host "      $found match(es)"
+    }
+    catch { Add-Note "loki" "error" "Loki-RS could not be run: $(Get-FirstLine $_)" }
+    finally { Pop-Location; Remove-Item -LiteralPath $run -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+if ($PrintConfig) {
+    if ($CollectFiles) { Write-Host "  files\ copies of programs that run from outside the Windows folders and of recent programs and scripts, up to $MaxFileMB MB" }
+    exit 0
 }
 
 # ---- Archive --------------------------------------------------------------------------------------

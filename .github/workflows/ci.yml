@@ -49,10 +49,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - if: runner.os != 'Windows'
-        run: mkdir out && sudo sh collectors/ir_collect.sh --collect-files -o out
+        run: mkdir out && sudo sh collectors/ir_collect.sh --collect-files --audit-trail -o out
       - if: runner.os == 'Windows'
         shell: cmd
-        run: mkdir out && powershell -NoProfile -ExecutionPolicy Bypass -File collectors\ir_collect.ps1 -CollectFiles -MaxFileMB 4 -OutputDir out
+        run: mkdir out && powershell -NoProfile -ExecutionPolicy Bypass -File collectors\ir_collect.ps1 -CollectFiles -AuditTrail -MaxFileMB 4 -OutputDir out
+      # Again, short, with a memory scan by Loki-RS.
+      - shell: bash
+        run: ./scripts/get-loki.sh && mv tools/loki/* loki
+      - if: runner.os != 'Windows'
+        run: sudo sh collectors/ir_collect.sh --quick --loki loki -o out
+      - if: runner.os == 'Windows'
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File collectors\ir_collect.ps1 -Quick -Loki loki -OutputDir out
       - uses: actions/upload-artifact@v4
         with:
           name: collection-${{ matrix.os }}

@@ -80,9 +80,14 @@ def test_archives_of_real_computers():
         for f in findings(data):
             print(f["severity"], f["artifact"], f["title"], f["description"][:160], sep=" | ")
         assert len(data["processes"]) > 5 and data["installed_software"], archive
+        quick = "copied_artifacts" not in data
+        # The short run is the one with Loki-RS.
+        assert ("loki_matches" in data) == quick, archive
+        assert quick or len(data["audit_trail"]) > 10_000
         if info["os"] == "Windows":
             assert len(data["services"]) > 50 and data["scheduled_tasks"] and data["autoruns"]
-            assert all(len(data[k]) > 0 for k in ("evtx_System", "evtx_Security", "registry_SYSTEM"))
+            assert all(len(data[k]) > 0 for k in ("evtx_System", "evtx_Security", "firewall_rules", "loaded_modules"))
+            assert quick or all(len(data[k]) > 0 for k in ("registry_SYSTEM", "shimcache", "amcache"))
             assert any(p["sha256"] and p["signed_by"] for p in data["processes"])
         else:
             assert any(p["sha256"] for p in data["processes"])
@@ -194,3 +199,140 @@ def test_web_log_reports_what_was_answered_not_every_404():
 def test_report_names_the_examined_computer():
     from app.orchestrator import Orchestrator
     assert Orchestrator._hosts(LINUX) == ["h"] and Orchestrator._hosts({}) == []
+
+
+# ── Original files of the disk ──
+
+def chrome_history(path):
+    import sqlite3
+    con = sqlite3.connect(path)
+    con.executescript("""
+        CREATE TABLE urls (id INTEGER, url TEXT, title TEXT, visit_count INTEGER);
+        CREATE TABLE visits (url INTEGER, visit_time INTEGER);
+        CREATE TABLE downloads (id INTEGER, start_time INTEGER, target_path TEXT, total_bytes INTEGER, referrer TEXT);
+        CREATE TABLE downloads_url_chains (id INTEGER, chain_index INTEGER, url TEXT);
+        INSERT INTO urls VALUES (1, 'https://example.com/a', 'A', 2);
+        INSERT INTO visits VALUES (1, 13300000000000000);
+        INSERT INTO downloads VALUES (1, 13300000000000000, 'C:\\Users\\ana\\Downloads\\faktura.pdf.exe', 5, '');
+        INSERT INTO downloads_url_chains VALUES (1, 0, 'http://203.0.113.9/f');""")
+    con.commit()
+    con.close()
+    return path.read_bytes()
+
+
+@pytest.mark.parametrize("place", ["disk/C/Users/ana/AppData/Local/Google/Chrome/User Data/Default/History",
+                                   "disk/home/ana/.config/google-chrome/Default/History",
+                                   "uploads/auto/C%3A/Users/ana/AppData/Local/Google/Chrome/User Data/Default/History"])
+def test_browser_history_and_downloads(tmp_path, place):
+    data = read(make_archive(tmp_path / "a.tar.gz", {place: chrome_history(tmp_path / "db")}))
+    assert data["browser_history"] == [{"user": "ana", "browser": "Chrome", "timestamp": "2022-06-18T04:26:40+00:00",
+                                        "url": "https://example.com/a", "title": "A", "visit_count": 2}]
+    assert titles(data)["Downloaded program disguised as a document"]["severity"] == "high"
+
+
+def test_unreadable_original_files_are_reported(tmp_path):
+    data = read(make_archive(tmp_path / "a.tar.gz", {
+        "disk/C/Windows/Prefetch/A.EXE-11111111.pf": b"broken", "disk/C/Users/ana/Desktop/a.lnk": b"broken",
+        "disk/home/ana/.mozilla/firefox/x/places.sqlite": b"broken"}))
+    reasons = {l["artifact"]: l["reason"] for l in data["_parse_limits"]}
+    assert "1 of 1 files" in reasons["prefetch"] and "1 shortcut" in reasons["lnk"] and "places.sqlite" in reasons["browser_history"]
+
+
+def test_archive_cannot_write_outside_its_folder(tmp_path):
+    data = read(make_archive(tmp_path / "a.tar.gz", {"disk/C/Users/x/../../../../evil.lnk": b"x"}))
+    assert "lnk" not in data and "_parse_limits" not in data
+
+
+# ── Loki-RS ──
+
+def loki_log(*events, end=True) -> bytes:
+    rows = [{"event_type": "scan_start", "message": "Loki-RS scan started"}, *events]
+    if end:
+        rows.append({"event_type": "scan_end", "message": "Loki-RS scan finished."})
+    return "\n".join(map(json.dumps, rows)).encode()
+
+
+def loki_match(rule, score, level, **where):
+    return {"event_type": "file_match" if "file_path" in where else "process_match", "level": level, "score": score, **where,
+            "reasons": [{"message": rule, "score": score, "matched_strings": ["$a: 'x' @ 1"]}]}
+
+
+def test_loki_results_become_findings(tmp_path):
+    yara = "YARA match with rule Webshell_X"
+    data = read(make_archive(tmp_path / "a.tar.gz", {"loki.jsonl": loki_log(
+        loki_match(yara, 90, "ALERT", file_path="/var/www/a.php"),
+        loki_match("YARA-X match with rule Mimikatz_X", 90, "ALERT", pid=7, process_name="bash"),
+        loki_match("File Name IOC matched PATTERN: x", 90, "ALERT", file_path="/opt/x"))}))
+    assert "loki" not in data and "_parse_limits" not in data
+    found = titles(data)
+    assert found["Loki-RS: Webshell_X"]["severity"] == "critical" and found["Loki-RS: Webshell_X"]["tier"] == "LIKELY"
+    # Text in memory may only have been read there; a name proves nothing.
+    assert found["Loki-RS: Mimikatz_X (in memory)"]["severity"] == "high"
+    assert found["Loki-RS: File Name IOC matched"]["severity"] == "medium"
+
+
+def test_loki_log_uploaded_alone_and_cut_short(tmp_path):
+    (tmp_path / "loki.jsonl").write_bytes(loki_log({"event_type": "error", "level": "ERROR", "message": "no access"}, end=False))
+    data = read(tmp_path / "loki.jsonl")
+    assert data["loki_matches"] == []
+    reasons = " ".join(l["reason"] for l in data["_parse_limits"])
+    assert "no access" in reasons and "did not finish" in reasons
+
+
+# ── The other new lists ──
+
+@pytest.mark.parametrize("artifact, row, title", [
+    ("archive_contents", {"archive": "/a.zip", "path": "x/faktura.pdf.exe"}, "Archive with a program disguised as a document"),
+    ("shared_folders", {"name": "x", "path": "C:\\", "access": "Everyone: Allow Full"}, "Shared folder that anyone can write to"),
+    ("shared_folders", {"name": "x", "options": "*(ro,no_root_squash)"}, "Shared folder gives remote root full rights"),
+    ("firewall_rules", {"name": "x", "action": "Allow", "direction": "In", "enabled": True, "program": "C:\\Users\\Public\\a.exe"},
+     "Firewall lets others reach a program in an unusual folder"),
+    ("loaded_modules", {"path": "C:\\Users\\Public\\a.dll", "signed_by": "unsigned", "processes": "a (1)"},
+     "Unsigned library loaded from an unusual folder"),
+    ("srum_network", {"path": "\\Device\\HarddiskVolume3\\Users\\Public\\r.exe", "bytes_sent": 9e9},
+     "Large upload by a program in an unusual folder"),
+    ("pca_launches", {"path": "C:\\Users\\Public\\a.exe", "last_run": "x"}, "Program started from Public"),
+    ("jump_lists", {"target": "powershell.exe", "args": "-enc SQBFAFgAIAAoAE4AZQB3AC0ATwBiAGoA"}, "Suspicious LNK target: PowerShell encoded command"),
+])
+def test_new_lists_are_examined(artifact, row, title):
+    found = titles({artifact: [row]})
+    assert any(t.startswith(title) for t in found), list(found)
+
+
+@pytest.mark.parametrize("artifact, row", [
+    ("shared_folders", {"name": "C$", "path": "C:\\", "access": "BUILTIN\\Administrators: Allow Full"}),
+    ("firewall_rules", {"name": "x", "action": "Allow", "direction": "In", "enabled": False, "program": "C:\\ProgramData\\Acme\\server.exe"}),
+    ("loaded_modules", {"path": "C:\\ProgramData\\A\\a.dll", "signed_by": "Adobe Inc."}),
+    ("browser_downloads", {"url": "https://example.com/a.exe", "path": "C:\\Users\\a\\Downloads\\a.exe"}),
+    ("personal_files", {"path": "/home/a/.ssh/id_rsa", "kind": "ssh private key"}),
+    ("systemd_units", {"name": "x", "path": "/usr/lib/systemd/system/x", "command": "/usr/sbin/xfs_scrub -b -M /tmp/scrub/ %f"}),
+    ("syslog_recent", {"raw": "2026-12-30T13:49:39Z h systemd[1]: modprobe@dm_multipath.service: Deactivated successfully."}),
+])
+def test_ordinary_new_things_are_left_alone(artifact, row):
+    assert findings({artifact: [row]}) == []
+
+
+def test_addresses_known_from_earlier_attacks(tmp_path, monkeypatch):
+    (tmp_path / "iocs").mkdir()
+    (tmp_path / "iocs" / "c2-iocs.txt").write_text("# APT X\nevil.example\n10.0.0.1\n198.51.100.7\n")
+    monkeypatch.setenv("YARA_RULES_DIR", str(tmp_path))
+    found = titles({"browser_history": [{"url": "https://a.evil.example/x"}, {"url": "https://notevil.example/"}],
+                    "network_connections": [{"remote": "198.51.100.7:443", "process_name": "a"}, {"remote": "10.0.0.1:443", "process_name": "a"}]})
+    assert {t for t in found if "known from" in t} == {f"Address known from earlier attacks: {a}" for a in ("evil.example", "198.51.100.7")}
+
+
+def test_inventory_of_the_computer_is_in_the_report():
+    from app.html_report import _render_inventory
+    from app.inventory import build_inventory
+    from app.row_store import MemoryRowSource
+    tables = build_inventory(MemoryRowSource({
+        "processes": [{"pid": "1", "name": "<b>", "cmdline": "x"}] * 1001, "users": [{"name": "root", "uid": "0"}]}))
+    assert [t["title"] for t in tables] == ["Processes", "Local accounts"] and tables[0]["columns"] == ["PID", "Name", "Command"]
+    out = _render_inventory(tables)
+    assert "1001 (the first 1000 are shown)" in out and "<b>" not in out.replace("<summary><b>", "") and _render_inventory([]) == ""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs sh")
+def test_print_config_collects_nothing(tmp_path):
+    run = subprocess.run(["sh", str(SCRIPTS / "ir_collect.sh"), "--print-config", "-o", str(tmp_path)], capture_output=True, text=True)
+    assert run.returncode == 0 and "copied_artifacts" in run.stdout and not list(tmp_path.iterdir())

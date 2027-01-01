@@ -60,6 +60,8 @@ SINGLE_ROW_ARTIFACTS = {
     "browser_history", "recent_files", "installed_software", "hotfixes",
     "recently_modified_files", "defender_mplogs", "collected_files_manifest",
     "logged_in_users", "protection_state", "defender_detections", "collection_log",
+    "shared_folders", "firewall_rules", "smb_sessions", "loaded_modules", "open_files",
+    "personal_files", "archive_contents", "copied_artifacts", "audit_trail",
 }
 
 VELO_PASSWORDS = [b"infected", b"password", b"velociraptor", b""]
@@ -632,6 +634,8 @@ class CollectorManager:
             source_type = "textlog"
 
         self._postprocess_defender_mplogs(extracted_data)
+        from app.detection.loki import normalize_loki
+        normalize_loki(extracted_data)
 
         total_items = sum(
             len(v) if isinstance(v, list) else 1
@@ -901,6 +905,7 @@ class CollectorManager:
                 break
 
         self._parse_device_logs(zf, names, data)
+        self._read_disk_artifacts(zf, names, data)
         # Content-scan any file bytes the collection carries.
         self._scan_zip_with_yara(zf, names, data)
 
@@ -971,6 +976,7 @@ class CollectorManager:
         # Parse EVTX / registry hives found anywhere in the ZIP.
         self._parse_binary_artifacts(zf, names, data)
         self._parse_device_logs(zf, names, data)
+        self._read_disk_artifacts(zf, names, data)
         # Content-scan any file bytes the collection carries.
         self._scan_zip_with_yara(zf, names, data)
         self._read_collection_log(data)
@@ -992,6 +998,16 @@ class CollectorManager:
                 stored = str(hit.get("_source_file") or hit.get("filename") or "").rsplit("/", 1)[-1]
                 if stored in names:
                     hit["filename"] = names[stored]
+
+    @staticmethod
+    def _read_disk_artifacts(zf: zipfile.ZipFile, names: list[str], data: dict) -> None:
+        """Prefetch, Amcache, shortcuts, browser history ... from the original files."""
+        from app.disk_artifacts import read_collection
+        try:
+            read_collection(zf, names, data)
+        except Exception as e:
+            logger.warning(f"Disk artifacts: {e}", exc_info=True)
+            note_limit(data, "disk artifacts", f"could not be read: {type(e).__name__}: {e}")
 
     def _parse_device_logs(self, zf: zipfile.ZipFile, names: list[str], data: dict) -> None:
         """Turn setupapi.dev.log into an inventory of installed devices."""
@@ -1050,7 +1066,9 @@ class CollectorManager:
                         info = zf.getinfo(name)
                     except KeyError:
                         continue
-                    if not is_scannable(decoded, info.file_size):
+                    # Registry hives and databases under disk/ have their own readers.
+                    if not is_scannable(decoded, info.file_size) or (
+                            "disk/" in decoded and decoded.lower().endswith(".dat")):
                         continue
                     if not scanner.available:
                         note_limit(data, "yara", "YARA rules not available, file content not scanned")

@@ -275,9 +275,9 @@ _AUTH_PATTERNS = [
     (re.compile(r'sudo:\s+(\S+) : .*COMMAND=(.*)',                            re.I), "low",    "T1548.003", "Sudo command execution"),
     (re.compile(r'new user:|(?:useradd|usermod|groupadd)\[\d+\]|password changed for', re.I), "medium", "T1136.001", "User/group modification"),
     (re.compile(r'crontab\[\d+\].*(?:REPLACE|EDIT)|at\.allow',                              re.I), "low",    "T1053.003", "Cron change or use"),
-    (re.compile(r'segfault|kernel BUG|Oops|panic',                           re.I), "low",    "T1499",     "Kernel error / crash"),
+    (re.compile(r'segfault|kernel BUG|Oops|panic(?!=)',                           re.I), "low",    "T1499",     "Kernel error / crash"),
     (re.compile(r'iptables|ufw|firewalld',                                   re.I), "low",    "T1562.004", "Firewall rule change"),
-    (re.compile(r'insmod|modprobe|rmmod',                                    re.I), "medium", "T1547.006", "Kernel module load/unload"),
+    (re.compile(r'\b(?:insmod|rmmod|modprobe)\b(?!@)',                                    re.I), "medium", "T1547.006", "Kernel module load/unload"),
     (re.compile(r'(chmod|chown)\s+[0-9]*7[0-9]*\s',                        re.I), "medium", "T1222",     "Permissive file permission change"),
 ]
 

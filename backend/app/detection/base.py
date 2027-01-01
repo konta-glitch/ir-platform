@@ -210,6 +210,8 @@ ADDITIONAL_PASSES: list[tuple[list[str], Callable]] = []
 def location_of(desc: str) -> str:
     """"Running from Temp" → "Temp". For artifacts that show a file was there
     but not that it ran."""
+    if desc == "Executable directly in Windows root":
+        return "the Windows folder itself"
     return re.sub(r"^(?:Running|Executed)(?: directly)? from ", "", desc)
 
 

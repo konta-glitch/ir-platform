@@ -520,6 +520,16 @@ class AgentService:
             return SqliteRowSource(path)
         return MemoryRowSource(agent_data.get("structured_data") or {})
 
+    async def inventory(self, incident_id: str) -> list[dict]:
+        """Processes, services, accounts and autostart of the examined computer."""
+        from app.inventory import build_inventory
+        try:
+            source = self._rows(incident_id, await self.load_data(incident_id) or {})
+            return await asyncio.to_thread(build_inventory, source)
+        except Exception as exc:            # the report matters more than this part of it
+            logger.warning(f"No inventory for {incident_id}: {exc}")
+            return []
+
     async def save_data(self, incident_id: str, blob: dict) -> None:
         self._data[incident_id] = blob
         try:

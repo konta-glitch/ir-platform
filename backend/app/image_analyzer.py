@@ -23,6 +23,7 @@ from typing import Any
 
 from app.config import get_settings
 from app.coverage import LIMITS_KEY, note_limit
+from app.disk_artifacts import READERS, browsers_of_image, read_windows
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +109,8 @@ class ImageAnalyzer:
             artifacts = [
                 "registry", "eventlogs", "prefetch", "tasks",
                 "users", "services", "autoruns", "timeline", "browser",
-                "amcache", "shimcache", "userassist", "recyclebin", "shellbags",
+                "amcache", "amcache_drivers", "shimcache", "userassist", "recyclebin", "shellbags",
+                "pca_launches", "lnk", "jump_lists", "srum_network", "srum_programs", "etl_records",
             ]
 
         logger.info(f"Analyzing image: {path.name} ({path.stat().st_size / 1e9:.1f}GB)")
@@ -151,26 +153,18 @@ class ImageAnalyzer:
                             results.update(logs)
                         else:
                             results["eventlogs"] = self._extract_eventlogs(target)
-                    elif artifact == "prefetch":
-                        results["prefetch"] = self._extract_prefetch(target)
+                    elif artifact in READERS:
+                        results[artifact] = read_windows(target, artifact, self._notes, self.max_rows)
                     elif artifact == "tasks":
                         results["tasks"] = self._extract_tasks(target)
                     elif artifact == "timeline":
                         results["timeline"] = self._extract_timeline(target)
                     elif artifact == "browser":
-                        results["browser"] = self._extract_browser(target)
+                        results.update(browsers_of_image(target, self._notes))
                     elif artifact == "registry":
                         results["registry_autoruns"] = self._extract_registry_autoruns(target)
-                    elif artifact == "amcache":
-                        results["amcache"] = self._extract_amcache(target)
-                    elif artifact == "shimcache":
-                        results["shimcache"] = self._extract_shimcache(target)
-                    elif artifact == "userassist":
-                        results["userassist"] = self._extract_userassist(target)
                     elif artifact == "recyclebin":
                         results["recyclebin"] = self._extract_recyclebin(target)
-                    elif artifact == "shellbags":
-                        results["shellbags"] = self._extract_shellbags(target)
                 except Exception as e:
                     logger.warning(f"  Failed to extract {artifact}: {e}")
                     results[artifact] = {"error": str(e)}
@@ -238,9 +232,10 @@ class ImageAnalyzer:
             for svc in target.services():
                 services.append({
                     "name": _safe_str(getattr(svc, 'name', '')),
-                    "display_name": _safe_str(getattr(svc, 'display_name', '')),
-                    "image_path": _safe_str(getattr(svc, 'image_path', '')),
-                    "start_type": _safe_str(getattr(svc, 'start_type', '')),
+                    "display_name": _safe_str(getattr(svc, 'displayname', '')),
+                    "image_path": f"{_safe_str(getattr(svc, 'imagepath', ''))} {_safe_str(getattr(svc, 'imagepath_args', ''))}".strip(),
+                    "start_type": _safe_str(getattr(svc, 'start', '')),
+                    "service_dll": _safe_str(getattr(svc, 'servicedll', '')),
                     "type": _safe_str(getattr(svc, 'type', '')),
                 })
                 if self._full("services", services):
@@ -252,13 +247,12 @@ class ImageAnalyzer:
     def _extract_autoruns(self, target) -> list[dict]:
         autoruns = []
         try:
-            for entry in target.autoruns():
+            for entry in target.runkeys():
                 autoruns.append({
                     "name": _safe_str(getattr(entry, 'name', '')),
-                    "type": _safe_str(getattr(entry, 'type', '')),
-                    "path": _safe_str(getattr(entry, 'path', '')),
-                    "value": _safe_str(getattr(entry, 'value', '')),
-                    "source": _safe_str(getattr(entry, 'source', '')),
+                    "key": _safe_str(getattr(entry, 'key', '')),
+                    "value": _safe_str(getattr(entry, 'command', '')),
+                    "modified": _safe_str(getattr(entry, 'ts', '')),
                 })
                 if self._full("autoruns", autoruns):
                     break
@@ -322,30 +316,14 @@ class ImageAnalyzer:
                    f"the image; export the EVTX files for the complete logs")
         return events
 
-    def _extract_prefetch(self, target) -> list[dict]:
-        prefetch = []
-        try:
-            for pf in target.prefetch():
-                prefetch.append({
-                    "executable": _safe_str(getattr(pf, 'filename', '')),
-                    "run_count": getattr(pf, 'run_count', 0),
-                    "last_run": _safe_str(getattr(pf, 'last_run', '')),
-                    "path": _safe_str(getattr(pf, 'path', '')),
-                })
-                if self._full("prefetch", prefetch):
-                    break
-        except Exception as e:
-            self._failed("prefetch", e)
-        return prefetch
-
     def _extract_tasks(self, target) -> list[dict]:
         tasks = []
         try:
             for task in target.tasks():
                 tasks.append({
-                    "name": _safe_str(getattr(task, 'name', '')),
-                    "path": _safe_str(getattr(task, 'path', '')),
-                    "command": _safe_str(getattr(task, 'command', '')),
+                    "name": _safe_str(getattr(task, 'uri', '') or getattr(task, 'task_name', '')),
+                    "path": _safe_str(getattr(task, 'task_path', '')),
+                    "command": _safe_str(getattr(task, 'app_name', '') or getattr(task, 'command', '')),
                     "args": _safe_str(getattr(task, 'args', '')),
                     "author": _safe_str(getattr(task, 'author', '')),
                     "enabled": getattr(task, 'enabled', None),
@@ -398,22 +376,6 @@ class ImageAnalyzer:
         entries.sort(key=lambda x: x.get("modified", ""), reverse=True)
         return entries
 
-    def _extract_browser(self, target) -> list[dict]:
-        history = []
-        try:
-            for entry in target.browser_history():
-                history.append({
-                    "browser": _safe_str(getattr(entry, 'browser', '')),
-                    "url": _safe_str(getattr(entry, 'url', '')),
-                    "title": _safe_str(getattr(entry, 'title', '')),
-                    "visit_time": _safe_str(getattr(entry, 'ts', '')),
-                })
-                if self._full("browser", history):
-                    break
-        except Exception as e:
-            self._failed("browser", e)
-        return history
-
     def _extract_registry_autoruns(self, target) -> list[dict]:
         """Extract autorun entries from registry hives."""
         entries = []
@@ -438,59 +400,6 @@ class ImageAnalyzer:
             self._failed("registry_autoruns", e)
         return entries
 
-    def _extract_amcache(self, target) -> list[dict]:
-        """Extract Amcache entries — application execution tracking."""
-        entries = []
-        try:
-            for entry in target.amcache():
-                entries.append({
-                    "path": _safe_str(getattr(entry, 'path', '')),
-                    "sha1": _safe_str(getattr(entry, 'sha1', '')),
-                    "name": _safe_str(getattr(entry, 'name', '')),
-                    "publisher": _safe_str(getattr(entry, 'publisher', '')),
-                    "version": _safe_str(getattr(entry, 'version', '')),
-                    "last_modified": _safe_str(getattr(entry, 'last_modified', '')),
-                    "install_date": _safe_str(getattr(entry, 'install_date', '')),
-                })
-                if self._full("amcache", entries):
-                    break
-        except Exception as e:
-            self._failed("amcache", e)
-        return entries
-
-    def _extract_shimcache(self, target) -> list[dict]:
-        """Extract Shimcache/AppCompatCache — program execution evidence."""
-        entries = []
-        try:
-            for entry in target.shimcache():
-                entries.append({
-                    "path": _safe_str(getattr(entry, 'path', '')),
-                    "last_modified": _safe_str(getattr(entry, 'last_modified', '')),
-                    "index": getattr(entry, 'index', None),
-                })
-                if self._full("shimcache", entries):
-                    break
-        except Exception as e:
-            self._failed("shimcache", e)
-        return entries
-
-    def _extract_userassist(self, target) -> list[dict]:
-        """Extract UserAssist — GUI program execution tracking."""
-        entries = []
-        try:
-            for entry in target.userassist():
-                entries.append({
-                    "path": _safe_str(getattr(entry, 'path', '')),
-                    "run_count": getattr(entry, 'number_of_executions', 0),
-                    "last_executed": _safe_str(getattr(entry, 'last_execution_date_time', '')),
-                    "focus_time": getattr(entry, 'application_focus_duration', 0),
-                })
-                if self._full("userassist", entries):
-                    break
-        except Exception as e:
-            self._failed("userassist", e)
-        return entries
-
     def _extract_recyclebin(self, target) -> list[dict]:
         """Extract Recycle Bin entries."""
         entries = []
@@ -498,28 +407,11 @@ class ImageAnalyzer:
             for entry in target.recyclebin():
                 entries.append({
                     "path": _safe_str(getattr(entry, 'path', '')),
-                    "deleted_time": _safe_str(getattr(entry, 'deleted_time', '')),
+                    "deleted_time": _safe_str(getattr(entry, 'ts', '')),
                     "filesize": getattr(entry, 'filesize', 0),
                 })
                 if self._full("recyclebin", entries):
                     break
         except Exception as e:
             self._failed("recyclebin", e)
-        return entries
-
-    def _extract_shellbags(self, target) -> list[dict]:
-        """Extract Shellbags — user directory navigation history."""
-        entries = []
-        try:
-            for entry in target.shellbags():
-                entries.append({
-                    "path": _safe_str(getattr(entry, 'path', '')),
-                    "last_accessed": _safe_str(getattr(entry, 'last_access', '')),
-                    "last_modified": _safe_str(getattr(entry, 'last_write', '')),
-                    "creation": _safe_str(getattr(entry, 'creation_date', '')),
-                })
-                if self._full("shellbags", entries):
-                    break
-        except Exception as e:
-            self._failed("shellbags", e)
         return entries

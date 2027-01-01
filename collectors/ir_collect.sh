@@ -7,7 +7,11 @@
 #   sudo sh ir_collect.sh                   full collection (recommended)
 #   sudo sh ir_collect.sh --quick           live state and persistence only
 #   sudo sh ir_collect.sh --collect-files   also copy suspicious files, for YARA
+#   sudo sh ir_collect.sh --loki DIR        also scan files and process memory with
+#                                           Loki-RS from DIR (scripts/get-loki.sh)
+#   sudo sh ir_collect.sh --audit-trail     also list every file on the disk
 #   sudo sh ir_collect.sh --output DIR      where to put the archive (default: here)
+#   sh ir_collect.sh --print-config         only show what would be collected
 #
 # The archive holds personal data (command history, logins, file names).
 # Get authorisation first and handle it as evidence.
@@ -19,13 +23,16 @@ export LC_ALL=C TZ=UTC0 COPYFILE_DISABLE=1
 umask 077
 PATH="$PATH:/usr/sbin:/sbin:/usr/local/sbin"
 
-usage() { sed -n '3,17s/^# \{0,1\}//p' "$0"; }
+usage() { sed -n '3,21s/^# \{0,1\}//p' "$0"; }
 
-QUICK=false FILES=false DEST=$(pwd) MAX_MB=32
+QUICK=false FILES=false AUDIT=false SHOW=false LOKI= DEST=$(pwd) MAX_MB=32
 while [ $# -gt 0 ]; do
     case $1 in
         -q|--quick) QUICK=true ;;
         --collect-files) FILES=true ;;
+        --audit-trail) AUDIT=true ;;
+        --print-config) SHOW=true ;;
+        --loki) [ $# -gt 1 ] || { echo "--loki needs the folder of Loki-RS" >&2; exit 2; }; shift; LOKI=$1 ;;
         -o|--output) [ $# -gt 1 ] || { echo "--output needs a folder" >&2; exit 2; }; shift; DEST=$1 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -34,6 +41,10 @@ while [ $# -gt 0 ]; do
 done
 [ -d "$DEST" ] && [ -w "$DEST" ] || { echo "Cannot write to $DEST" >&2; exit 2; }
 DEST=$(cd "$DEST" && pwd)
+if [ -n "$LOKI" ]; then
+    [ -x "$LOKI/loki" ] && [ -d "$LOKI/signatures" ] || { echo "No loki program and signatures folder in $LOKI" >&2; exit 2; }
+    LOKI=$(cd "$LOKI" && pwd)
+fi
 
 OS=$(uname -s)
 case $OS in
@@ -82,6 +93,7 @@ note() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$TMP/log"; }
 
 # collect ARTIFACT "field names" FUNCTION      the function prints the rows
 collect() {
+    $SHOW && { printf '  %-24s %s\n' "$1" "$2"; return; }
     printf '  [*] %-24s' "$1"
     : > "$TMP/why"
     "$3" > "$TMP/tsv" 2> "$TMP/err"
@@ -149,10 +161,14 @@ hashes() {
 
 # join_on FILE COLUMN      adds the value of FILE (key <tab> value) as last field
 join_on() {
-    awk -F "$TAB" -v OFS="$TAB" -v table="$1" -v col="$2" '
-        BEGIN { while ((getline line < table) > 0) { i = index(line, FS); v[substr(line, 1, i - 1)] = substr(line, i + 1) } }
+    # Names go through the environment: awk -v would read a backslash in them.
+    JOIN_TABLE=$1 awk -F "$TAB" -v OFS="$TAB" -v col="$2" '
+        BEGIN { table = ENVIRON["JOIN_TABLE"]; while ((getline line < table) > 0) { i = index(line, FS); v[substr(line, 1, i - 1)] = substr(line, i + 1) } }
         { print $0, v[$col] }'
 }
+
+# FILE -> its lines that are not empty or comments, on one line each
+code_lines() { grep -v '^[[:space:]]*\(#\|$\)' "$1" 2>/dev/null | tr '\t' ' '; }
 
 # user <tab> home folder of everyone who has one
 if $MAC; then
@@ -166,8 +182,9 @@ fi
 
 echo
 echo "  IR Collector - $HOST ($OS $(uname -r))"
-echo "  Mode: $($QUICK && echo quick || echo full)$($FILES && echo ', with file content')"
-if ! $ROOT; then
+echo "  Mode: $($QUICK && echo quick || echo full)$($FILES && echo ', with file content')$([ -n "$LOKI" ] && echo ', with Loki-RS')"
+$SHOW && echo "  Nothing is collected now. Lists, and the fields of each:"
+if ! $ROOT && ! $SHOW; then
     echo "  [!] Not running as root: other users' processes, logs and files will be missing"
     note "whole collection" partial "not run as root: other users' processes, protected logs and files are missing"
 fi
@@ -283,10 +300,48 @@ collect arp_table "ip mac interface" arp_table
 collect network_interfaces "interface family address" interfaces
 collect hosts_and_resolver "path line" name_settings
 
-# ---- Persistence ----------------------------------------------------------------
+shares() {
+    if $MAC; then
+        sharing -l 2>/dev/null | awk -v OFS="$TAB" '
+            function out() { if (path != "") print name, path, "smb/afp", opts; name = path = opts = "" }
+            { v = $0; sub(/^[^:]*:[ \t]*/, "", v); gsub(/\t/, " ", v) }
+            /^name:/ { out(); name = v } /^path:/ { path = v } /guest access:/ { opts = opts "guest access " v " " }
+            END { out() }'
+        return
+    fi
+    [ -r /etc/exports ] && code_lines /etc/exports | awk -v OFS="$TAB" '{ p = $1; $1 = ""; print p, p, "nfs", $0 }'
+    [ -r /etc/samba/smb.conf ] && awk -v OFS="$TAB" '
+        function out() { if (name != "" && name != "global") print name, path, "smb", opts; path = opts = "" }
+        /^[ \t]*[#;]/ { next }
+        /^[ \t]*\[/ { out(); name = $0; gsub(/^[ \t]*\[|\].*$/, "", name); next }
+        { i = index($0, "="); k = substr($0, 1, i - 1); v = substr($0, i + 1); gsub(/^[ \t]+|[ \t]+$/, "", k); gsub(/^[ \t]+|[ \t]+$/, "", v) }
+        k == "path" { path = v } k ~ /^(guest ok|public|writable|writeable|read only|valid users)$/ { opts = opts k "=" v "; " }
+        END { out() }' /etc/samba/smb.conf
+    true
+}
+firewall_rules() {
+    if $MAC; then
+        /usr/libexec/ApplicationFirewall/socketfilterfw --listapps 2>/dev/null | awk -v OFS="$TAB" '
+            /^[0-9]+ :/ { sub(/^[0-9]+ : */, ""); app = $0; next } app != "" && NF { gsub(/^[ \t(]+|[ \t)]+$/, ""); print "application", app ": " $0; app = "" }'
+        $ROOT && pfctl -sr 2>/dev/null | sed "s/^/pf$TAB/"
+        return
+    fi
+    $ROOT || { missing "needs root"; return; }
+    found=false
+    if have nft; then
+        if nft list ruleset > "$TMP/nft" 2> "$TMP/nft_err"; then found=true; tr '\t' ' ' < "$TMP/nft" | sed "s/^/nft$TAB/"
+        else missing "nft: $(head -n 1 "$TMP/nft_err")"; fi
+    fi
+    for t in iptables ip6tables; do
+        # With nft underneath these are the same rules.
+        have $t-save && ! $found && $t-save 2>/dev/null | grep -v '^#' | sed "s/^/$t$TAB/"
+    done
+    have nft || have iptables-save || missing "no nft or iptables"
+}
+collect shared_folders "name path type options" shares
+collect firewall_rules "source rule" firewall_rules
 
-# FILE -> its lines that are not empty or comments, on one line each
-code_lines() { grep -v '^[[:space:]]*\(#\|$\)' "$1" 2>/dev/null | tr '\t' ' '; }
+# ---- Persistence ----------------------------------------------------------------
 
 cron_jobs() {
     for f in /etc/crontab /etc/anacrontab /etc/cron.d/* /etc/cron.hourly/* /etc/cron.daily/* /etc/cron.weekly/* \
@@ -409,7 +464,7 @@ shell_startup() {
       done < "$TMP/homes"
     } | sort -u | while read -r f; do
         when=$(modified "$f")
-        code_lines "$f" | awk -v OFS="$TAB" -v f="$f" -v w="$when" '{ print f, w, $0 }'
+        code_lines "$f" | F=$f W=$when awk -v OFS="$TAB" '{ print ENVIRON["F"], ENVIRON["W"], $0 }'
     done
 }
 collect shell_profiles "path modified command" shell_startup
@@ -453,7 +508,7 @@ ssh_keys() {
         for f in "$h/.ssh/authorized_keys" "$h/.ssh/authorized_keys2"; do
             [ -f "$f" ] || continue
             [ -r "$f" ] || { missing "$f is not readable"; continue; }
-            w=$(modified "$f"); code_lines "$f" | awk -v OFS="$TAB" -v u="$u" -v f="$f" -v w="$w" '{ print u, f, w, $0 }'
+            w=$(modified "$f"); code_lines "$f" | U=$u F=$f W=$w awk -v OFS="$TAB" '{ print ENVIRON["U"], ENVIRON["F"], ENVIRON["W"], $0 }'
         done
     done < "$TMP/homes"
 }
@@ -486,7 +541,8 @@ shell_history() {
             [ -f "$f" ] || continue
             [ -L "$f" ] && missing "$f is a link to $(readlink "$f")"
             [ -r "$f" ] || { missing "$f is not readable"; continue; }
-            awk -v OFS="$TAB" -v u="$u" -v f="$f" "$AWK_TIME"'
+            U=$u F=$f awk -v OFS="$TAB" "$AWK_TIME"'
+                BEGIN { u = ENVIRON["U"]; f = ENVIRON["F"] }
                 { gsub(/\t/, " ") }
                 /^#[0-9]+$/ { t = substr($0, 2); next }
                 /^: [0-9]+:[0-9]+;/ { split($2, p, ":"); t = p[1]; sub(/^[^;]*;/, "") }
@@ -519,6 +575,23 @@ hunt() {
 }
 
 if ! $QUICK; then
+    # Files that programs hold open, without the system's own libraries and programs.
+    open_files() {
+        if $MAC; then
+            lsof -nP -d '^txt,^cwd,^rtd,^mem' -F pcun0tf 2>/dev/null | tr '\000' "$TAB" | awk -F "$TAB" -v OFS="$TAB" '
+                /^p/ { pid = substr($1, 2); for (i = 2; i <= NF; i++) if ($i ~ /^c/) name = substr($i, 2) }
+                /^f/ { type = file = ""; for (i = 1; i <= NF; i++) { if ($i ~ /^t/) type = substr($i, 2); if ($i ~ /^n/) file = substr($i, 2) }
+                       if (type == "REG") print pid, name, file }'
+        else
+            find / -maxdepth 0 -printf '' 2>/dev/null && printf=true || printf=false
+            for p in /proc/[0-9]*; do
+                [ "$p" = /proc/$$ ] && continue
+                if $printf; then find "$p/fd" -type l -printf '%l\n'; else for l in "$p"/fd/*; do readlink "$l"; done; fi 2>/dev/null | sed -n "s|^/|${p#/proc/}$TAB$(tr '\t|&' '   ' < "$p/comm" 2>/dev/null)$TAB/|p"
+            done
+        fi | grep -v "$TAB/\(dev\|proc\|sys\|usr\|System\)/" | grep -vF "$WORK" | awk '!seen[$0]++' | head -n 50000
+    }
+    collect open_files "pid process_name path" open_files
+
     recent_files() {
         hunt -type f -mtime -14 | sort -u > "$TMP/recent"
         describe < "$TMP/recent" | sort -t "$TAB" -k5,5r > "$TMP/recent_info"
@@ -542,6 +615,74 @@ if ! $QUICK; then
         join_on "$TMP/sha" 1 < "$TMP/suid_info"
     }
     collect suid_files "path size mode owner modified changed sha256" suid_files
+
+    # That they exist, and since when. Mail and private keys are not copied.
+    personal_files() {
+        while IFS="$TAB" read -r u h; do
+            limited 60 find "$h" -xdev -maxdepth 7 \( -name node_modules -o -name Caches -o -name .cache \) -prune -o -type f \( \
+                -name '*.ics' -o -name '*.pst' -o -name '*.ost' -o -name '*.olm' -o -name '*.eml' -o -name '*.emlx' -o -name '*.mbox' -o -name '*.msg' \
+                -o -path '*/.ssh/*' \) -print 2>/dev/null
+        done < "$TMP/homes" | head -n 20000 | sort -u > "$TMP/personal"
+        ls -d /var/mail/* /var/spool/mail/* 2>/dev/null >> "$TMP/personal"
+        while read -r f; do
+            detail=
+            case $f in
+                *.ics) kind=calendar; detail=$(grep -aio 'https\{0,1\}://[^[:space:]"<>\\;]*' "$f" 2>/dev/null | sort -u | head -n 3 | tr '\n' ' ') ;;
+                */.ssh/*)
+                    case $(head -n 1 "$f" 2>/dev/null) in
+                        *"PRIVATE KEY"*) kind="ssh private key"
+                            if grep -q ENCRYPTED "$f" || { have ssh-keygen && ! ssh-keygen -y -P '' -f "$f" >/dev/null 2>&1 </dev/null; }
+                            then detail="protected by a password"; else detail="not protected by a password"; fi ;;
+                        ssh-*|ecdsa-*) kind="ssh public key" ;;
+                        *) case $f in */known_hosts) kind="ssh known hosts"; detail="$(wc -l < "$f" | tr -d ' ') hosts" ;; *) kind="ssh file" ;; esac ;;
+                    esac ;;
+                *) kind=mail ;;
+            esac
+            printf '%s\t%s\t%s\n' "$f" "$kind" "$detail"
+        done < "$TMP/personal" > "$TMP/kinds"
+        describe < "$TMP/personal" | join_on "$TMP/kinds" 1
+    }
+    collect personal_files "path size mode owner modified changed kind detail" personal_files
+
+    # What is inside recent archives, by name.
+    archive_contents() {
+        grep -i '\.\(zip\|jar\|war\|tar\|tgz\|tar\.gz\|tar\.xz\|7z\|rar\)$' "$TMP/recent" > "$TMP/archives"
+        [ "$(wc -l < "$TMP/archives")" -le 200 ] || missing "only 200 archives were opened"
+        head -n 200 "$TMP/archives" | while read -r f; do
+            case $f in
+                *.[zZ][iI][pP]|*.jar|*.war)
+                    if have unzip; then unzip -Z1 "$f" 2>/dev/null </dev/null
+                    elif have bsdtar || $MAC; then tar -tf "$f" 2>/dev/null
+                    else missing "no unzip: ZIP files were not opened"; fi ;;
+                *.7z|*.rar) missing "7z and rar files are listed only in recently_modified_files" ;;
+                *) tar -tf "$f" 2>/dev/null ;;
+            esac | head -n 1000 | A=$f awk -v OFS="$TAB" '{ gsub(/\t/, " "); print ENVIRON["A"], $0 }'
+        done
+    }
+    collect archive_contents "archive path" archive_contents
+
+    # Browser databases: pages and downloads. Never passwords or cookies.
+    browser_files() {
+        while IFS="$TAB" read -r u h; do
+            if $MAC; then
+                b="$h/Library/Application Support"
+                for d in "$b/Google/Chrome" "$b/Microsoft Edge" "$b/BraveSoftware" "$b/Vivaldi" "$b/com.operasoftware.Opera" "$b/Arc" "$b/Chromium" "$b/Firefox" "$h/Library/Safari"; do
+                    [ -d "$d" ] && ! ls "$d" >/dev/null 2>&1 && missing "$d is not readable: give Terminal Full Disk Access"
+                done
+                find "$b/Google/Chrome" "$b/Microsoft Edge" "$b/BraveSoftware" "$b/Vivaldi" "$b/com.operasoftware.Opera" "$b/Arc/User Data" "$b/Chromium" \
+                    "$b/Firefox/Profiles" -maxdepth 4 \( -name History -o -name places.sqlite -o -name places.sqlite-wal \) -type f 2>/dev/null
+                ls "$h/Library/Safari/History.db" "$h/Library/Safari/History.db-wal" 2>/dev/null
+            else
+                find "$h/.config/google-chrome" "$h/.config/chromium" "$h/.config/microsoft-edge" "$h/.config/BraveSoftware" "$h/.config/vivaldi" "$h/.config/opera" \
+                    "$h/.mozilla/firefox" "$h/.librewolf" "$h/snap/firefox" "$h/snap/chromium" "$h/.var/app" -maxdepth 8 \( -name History -o -name places.sqlite -o -name places.sqlite-wal \) -type f 2>/dev/null
+            fi
+        done < "$TMP/homes" | sort -u > "$TMP/browsers"
+        describe < "$TMP/browsers" | while IFS="$TAB" read -r path size mode owner changed ctime; do
+            mkdir -p "$OUT/disk$(dirname "$path")" && cp "$path" "$OUT/disk$path" 2>/dev/null || { missing "$path could not be copied"; continue; }
+            printf '%s\t%s\t%s\t%s\n' "$path" "$size" "$owner" "$changed"
+        done
+    }
+    collect copied_artifacts "path size owner modified" browser_files
 
     # Name of the file and the text, so that nothing depends on the format.
     log_files() {
@@ -570,10 +711,16 @@ if ! $QUICK; then
             return
         fi
         set -- $(oldest_first /var/log/auth.log* /var/log/secure*)
-        if [ $# -gt 0 ]; then log_files "$@"
-        elif have journalctl; then
-            journalctl --no-pager -o short-iso --since "-30 days" SYSLOG_FACILITY=4 + SYSLOG_FACILITY=10 2>/dev/null |
-                grep -v '^-- ' | sed "s/^/journal$TAB/"
+        : > "$TMP/journal"
+        have journalctl && journalctl --no-pager -o short-iso --since "-30 days" SYSLOG_FACILITY=4 + SYSLOG_FACILITY=10 2>/dev/null |
+            grep -v '^-- ' | sed "s/^/journal$TAB/" > "$TMP/journal"
+        if [ $# -gt 0 ]; then
+            log_files "$@" > "$TMP/auth"
+            # Lines that are only in the journal: someone may have cleaned the text file.
+            awk '{ k = $0; sub(/^.*: */, "", k); match($0, /[^ ]+\[[0-9]+\]: /); k = substr($0, RSTART) }
+                FNR == 1 { file++ } file == 1 { seen[k]; next } !(k in seen)' "$TMP/auth" "$TMP/journal"
+            cat "$TMP/auth"
+        elif [ -s "$TMP/journal" ]; then cat "$TMP/journal"
         else missing "no auth.log, secure or journal"; fi | last_lines 50000
     }
     collect auth_log "file raw" auth_log
@@ -676,6 +823,45 @@ if $FILES; then
         done
     }
     collect collected_files_manifest "stored_as original_path size sha256 owner modified" copied_files
+fi
+
+# ---- Every file on the disk ---------------------------------------------------------------
+
+if $AUDIT; then
+    audit_trail() {
+        # With GNU find in one go; elsewhere through stat.
+        set -- \( -path /proc -o -path /sys -o -path /dev -o -path "$WORK" -o -path /System/Volumes -o -path /Volumes \) -prune -o -type f
+        if find / -maxdepth 0 -printf '' 2>/dev/null; then
+            for d in / $(awk '$3 ~ /^(ext[234]|xfs|btrfs|zfs|f2fs)$/ && $2 != "/" { print $2 }' /proc/mounts | sort -u); do
+                find "$d" -xdev "$@" -printf "%p$TAB%s$TAB%M$TAB%u$TAB%TY-%Tm-%TdT%TH:%TM:%TS$TAB%CY-%Cm-%CdT%CH:%CM:%CS\n" 2>/dev/null
+            done | sed "s/\.[0-9]*\($TAB\)/Z\1/g; s/\.[0-9]*$/Z/"
+        else find / -xdev "$@" -print 2>/dev/null | describe; fi
+    }
+    collect audit_trail "path size mode owner modified changed" audit_trail
+fi
+
+# ---- Loki-RS: YARA and known-bad lists over files and process memory -------------------------
+
+if [ -n "$LOKI" ] && $SHOW; then
+    echo "  loki                     findings of $LOKI/loki$($QUICK && echo ' (process memory only)')"
+elif [ -n "$LOKI" ]; then
+    echo "  [*] Loki-RS scan. This can take an hour or more on a full disk."
+    # It reads signatures and exclusions from the folder it is started in.
+    mkdir -p "$TMP/loki/config" && cp -R "$LOKI/signatures" "$TMP/loki/"
+    printf '%s\n' "$WORK" | sed 's/[][\.*^$+?(){}|]/\\&/g; s/^/^/' > "$TMP/loki/config/excludes.cfg"
+    set -- --no-tui --no-log --no-html --jsonl "$OUT/loki.jsonl" --folder /
+    $QUICK && set -- "$@" --no-fs
+    $MAC && note loki partial "macOS does not let a program read the memory of others: process memory was mostly not scanned"
+    (cd "$TMP/loki" && exec "$LOKI/loki" "$@") > "$TMP/loki_out" 2>&1 </dev/null
+    # 2 means that something was found.
+    code=$?; [ $code = 0 ] || [ $code = 2 ] || note loki error "Loki-RS stopped with code $code: $(grep . "$TMP/loki_out" | tail -n 1 | tr '\t' ' ' | cut -c1-200)"
+    rm -rf "$TMP/loki"
+    echo "      $(grep -c '_match"' "$OUT/loki.jsonl" 2>/dev/null) match(es)"
+fi
+
+if $SHOW; then
+    $FILES && echo "  files/                   copies of programs that run from outside the system folders and of recent programs and scripts, up to $MAX_MB MB"
+    exit 0
 fi
 
 # ---- Archive ----------------------------------------------------------------------------

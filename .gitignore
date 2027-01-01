@@ -52,3 +52,6 @@ Thumbs.db
 
 # ── Docker ──
 *.pid
+
+# Loki-RS, fetched by scripts/get-loki.sh
+tools/loki/

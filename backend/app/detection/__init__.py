@@ -18,6 +18,8 @@ Package layout (one logical concern per file):
   behavior_correlation.py           — cross-finding attack chain detection
   risk_scoring.py                    — process/entity risk aggregation
   clustering.py                       — group findings into one entity
+  traces.py                            — downloads, SRUM, shares, firewall, known addresses
+  loki.py                               — results of a Loki-RS scan
 
 Adding a NEW detector module: write detect_foo(engine, key, rows) in a new
 file, import it below, and add one register_route(...) call. Nothing else
@@ -39,6 +41,11 @@ from app.detection.base import (
 )
 from app.detection.defender import detect_defender_history, detect_protection_state
 from app.detection.persistence import detect_wmi_subscriptions
+from app.detection.loki import detect_loki
+from app.detection.traces import (
+    detect_archive_contents, detect_browser_downloads, detect_firewall_rules, detect_known_addresses,
+    detect_loaded_modules, detect_program_launches, detect_shares, detect_srum,
+)
 from app.detection.unix import (
     detect_accounts, detect_changed_system_files, detect_kernel_modules, detect_recent_files,
     detect_shell_history, detect_startup, detect_sudo_rules, detect_suid,
@@ -84,7 +91,17 @@ from app.detection.timestomp import detect_mft
 register_route(["cron_jobs", "systemd_units", "launch_items", "background_items", "shell_profiles"], detect_startup)
 register_route(["shell_history"], detect_shell_history)
 # Only says which file is which copy; the files are in the other lists and YARA reads them.
-register_route(["collected_files_manifest"], lambda engine, key, rows: None)
+# Lists of what exists. Names and addresses in them are still checked by the passes below.
+register_route(["collected_files_manifest", "copied_artifacts", "open_files", "personal_files", "browser_history",
+                "etl_records", "amcache_drivers", "audit_trail"], lambda engine, key, rows: None)
+register_route(["loki_matches"], detect_loki)
+register_route(["browser_downloads"], detect_browser_downloads)
+register_route(["archive_contents"], detect_archive_contents)
+register_route(["pca_launches"], detect_program_launches)
+register_route(["srum"], detect_srum)
+register_route(["loaded_modules"], detect_loaded_modules)
+register_route(["shared_folders"], detect_shares)
+register_route(["firewall_rules"], detect_firewall_rules)
 register_route(["sudo_rules"], detect_sudo_rules)
 register_route(["kernel_modules"], detect_kernel_modules)
 register_route(["suid_files"], detect_suid)
@@ -111,7 +128,7 @@ register_route(["shellbag"], detect_shellbags)
 register_route(["amcache"], detect_amcache)
 register_route(["prefetch"], detect_execution)
 register_route(["registry", "run", "autorun", "startup"], detect_persistence_registry)
-register_route(["lnk", "shortcut"], detect_lnk)
+register_route(["lnk", "shortcut", "jump_list", "jumplist"], detect_lnk)
 register_route(["searchglobs", "matches", "metadata", "upload"], detect_file_anomalies)
 
 # Additional passes run ALONGSIDE whichever primary route matched, for the
@@ -131,6 +148,7 @@ register_additional_pass(
     detect_hash_reputation,
 )
 register_additional_pass([""], detect_file_name_iocs)       # paths are everywhere
+register_additional_pass(["dns", "netstat", "network_connections", "browser_", "downloaded_files", "sysmon"], detect_known_addresses)
 # Text-based log formats: syslog, Apache/Nginx, Zeek, Suricata EVE, CSV/SIEM
 register_route(
     ["syslog", "authlog", "auth_log", "apache", "nginx", "iis",

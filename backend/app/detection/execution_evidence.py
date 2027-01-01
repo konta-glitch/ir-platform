@@ -82,17 +82,20 @@ def detect_execution(engine, key: str, rows: list[dict]) -> None:
         path = engine._get(entry, ["Path", "path", "FullPath"])
 
         evidence = {"row_index": idx, "name": name, "path": path}
+        for field in ("run_count", "last_run"):
+            if entry.get(field):
+                evidence[field] = entry[field]
 
         full = f"{name} {path}"
-        # Prefetch stores the full device path only inside the .pf file, so with
+        # The path comes from inside the .pf file (disk_artifacts.py); with
         # name-only rows this check stays quiet by design.
         for pattern, desc, sev in engine._check_suspicious_paths(full, proc_name=name):
             engine._add_finding(
-                "execution", "medium",
+                "execution", sev,
                 f"Execution evidence from suspicious path",
-                f"'{name}' executed from {desc}: {path}",
+                f"'{name}' was executed from {location_of(desc)}: {path}",
                 key, evidence,
-                score=45, mitre="T1204",
+                score=45 if sev != "low" else 25, mitre="T1204",
             )
 
 
@@ -114,13 +117,13 @@ def detect_amcache(engine, key: str, rows: list[dict]) -> None:
             evidence["sha1"] = sha1
         for pattern, desc, sev in engine._check_suspicious_paths(f"{name} {path}", proc_name=name):
             engine._add_finding(
-                "program_presence", "medium",
+                "program_presence", sev,
                 "Amcache: program present in suspicious path",
                 f"Amcache recorded '{name or path}' in {location_of(desc)}: {path}. This proves the "
                 f"file was on the system, not that it ran — check Prefetch, UserAssist "
                 f"or BAM for execution.",
                 key, evidence,
-                score=40, mitre="T1036.005",
+                score=40 if sev != "low" else 25, mitre="T1036.005",
             )
 
 

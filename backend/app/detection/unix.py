@@ -49,7 +49,7 @@ COMMANDS = [(re.compile(p, re.I), d, s, m) for p, d, s, m in [
     (r"\b(?:ngrok|cloudflared|frpc|chisel|gsocket|gs-netcat)\b", "Tunnel to the outside", "medium", "T1572"),
 ]] + [(re.compile(p, re.I), d, s, "T1219") for p, d, s in SUSPICIOUS_CMDLINE if d.startswith("Remote access")]
 
-_FROM_TEMP = re.compile(rf"(?:^|[\s\"'=;&|]){_TEMP}[^\s\"';&|]+", re.I)
+_FROM_TEMP = re.compile(rf"(?:^|[\s\"'=;&|]){_TEMP}[^\s\"';&|]*[^\s\"';&|/](?![^\s\"';&|])", re.I)   # not a folder given as an option
 _HIDDEN = re.compile(r"/\.(?!config/|local/|cargo/|nvm/|npm|rbenv/|pyenv/|rustup/|vscode|cursor|docker/|bun/|deno/|"
                      r"oh-my-zsh|asdf/|sdkman/|build-id/|antigravity|orbstack|lmstudio|claude|dotnet)[\w-]+/[^\s\"']*$")
 _ROOTKITS = re.compile(r"^(?:diamorphine|reptile|suterusu|adore|knark|azazel|jynx|kbeast|puma|syslogk)", re.I)
